@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ダンジョン経営ゲーム（仮）／見本 段階1</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #0b0b10;
+    color: #9aa0b0;
+    font-family: sans-serif;
+  }
+  #wrap {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 0;
+    box-sizing: border-box;
+  }
+  canvas#screen {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    display: block;
+    cursor: crosshair;
+    background: #000;
+  }
+  #help {
+    font-size: 12px;
+    line-height: 1.7;
+    text-align: center;
+    margin: 0;
+    max-width: 90vw;
+  }
+  #help b { color: #cfd4e0; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="screen"></canvas>
+  <p id="help">
+    土のマスを <b>クリック</b>／<b>ドラッグ</b> で掘る。すでに掘られたマスに上下左右で隣り合う土だけが掘れる。<br>
+    掘るたびに「ホルチカラ」が減り、時間で少しずつ回復する。0 のときは掘れない。
+  </p>
+</div>
+
+<script>
+"use strict";
+
+/* ============================================================================
+   [1] 定数
+   一マスの大きさ・盤面のマス数など、あとから触る数値はすべてここに置く。
+   ========================================================================== */
+
+const CONFIG = {
+  TILE: 16,            // 一マスの大きさ（描画上の画素数）
+  COLS: 38,            // 盤面の横のマス数（仕様 3.5：横35〜40）
+  ROWS: 24,            // 盤面の縦のマス数（仕様 3.5：縦20〜26）
+  SKY_ROWS: 4,         // 上から何マスぶんを地上（空）とするか
+  DEPTH_TIERS: 3,      // 深さによる土の色の段階数（仕様 3.5：三段階でよい）
+
+  ENTRANCE_COL: 9,     // 入口のある列
+  START_DUG_DEPTH: 3,  // 最初に入口の下を何マス掘っておくか
+
+  DIG_MAX: 20,         // 掘る力の上限〔仮〕
+  DIG_COST: 1,         // 一マス掘るのに使う量〔仮〕
+  DIG_REGEN_PER_SEC: 0.7, // 一秒あたりの回復量〔仮〕
+
+  UI_BAR_H: 28,        // 盤面の下に置くUI帯の高さ（盤面には重ねない）
+};
+
+const SCREEN_W = CONFIG.COLS * CONFIG.TILE;
+const SCREEN_H = CONFIG.ROWS * CONFIG.TILE + CONFIG.UI_BAR_H;
+const GROUND_Y = CONFIG.SKY_ROWS * CONFIG.TILE; // 地面の高さ（画素）
+
+/* ============================================================================
+   [2] 盤面のデータ
+   ここは「何がどこにあるか」だけを持つ。絵のことは一切知らない。
+   ========================================================================== */
+
+const CELL = { SKY: 0, SOIL: 1, DUG: 2 };
+
+class Board {
+  constructor(cfg) {
+    this.cols = cfg.COLS;
+    this.rows = cfg.ROWS;
+    this.skyRows = cfg.SKY_ROWS;
+    this.tiers = cfg.DEPTH_TIERS;
+    this.entranceCol = cfg.ENTRANCE_COL;
+
+    this.digMax = cfg.DIG_MAX;
+    this.digCost = cfg.DIG_COST;
+    this.digRegen = cfg.DIG_REGEN_PER_SEC;
+    this.digPower = cfg.DIG_MAX;
+
+    this.version = 0; // 盤面が変わるたびに増える（絵の作り直しの合図）
+
+    this.cells = new Uint8Array(this.cols * this.rows);
+    for (let r = 0; r < this.rows; r++) {
+      for (let c = 0; c < this.cols; c++) {
+        this.cells[this.idx(c, r)] = (r < this.skyRows) ? CELL.SKY : CELL.SOIL;
+      }
+    }
+
+    // 入口と、その下の数マスを最初から掘っておく
+    for (let d = 0; d <= cfg.START_DUG_DEPTH; d++) {
+      this.cells[this.idx(this.entranceCol, this.skyRows + d)] = CELL.DUG;
+    }
+  }
+
+  idx(c, r) { return r * this.cols + c; }
+
+  inBounds(c, r) { return c >= 0 && c < this.cols && r >= 0 && r < this.rows; }
+
+  get(c, r) { return this.inBounds(c, r) ? this.cells[this.idx(c, r)] : CELL.SOIL; }
+
+  /** 深さの段階（0が浅い）。地上は0扱い。 */
+  tierOf(r) {
+    const under = this.rows - this.skyRows;
+    const d = Math.max(0, r - this.skyRows);
+    return Math.min(this.tiers - 1, Math.floor(d * this.tiers / under));
+  }
+
+  /** 掘れるマスか（力の残量は見ない） */
+  isDiggable(c, r) {
+    if (!this.inBounds(c, r)) return false;
+    if (this.cells[this.idx(c, r)] !== CELL.SOIL) return false;
+    // 既に掘られた場所に隣接している所しか掘れない（仕様 4-1）
+    return this.get(c - 1, r) === CELL.DUG
+        || this.get(c + 1, r) === CELL.DUG
+        || this.get(c, r - 1) === CELL.DUG
+        || this.get(c, r + 1) === CELL.DUG;
+  }
+
+  hasPower() { return this.digPower >= this.digCost; }
+
+  dig(c, r) {
+    if (!this.isDiggable(c, r) || !this.hasPower()) return false;
+    this.cells[this.idx(c, r)] = CELL.DUG;
+    this.digPower -= this.digCost;
+    this.version++;
+    return true;
+  }
+
+  update(dt) {
+    this.digPower = Math.min(this.digMax, this.digPower + this.digRegen * dt);
+  }
+}
+
+/* ============================================================================
+   [3] 絵
+   ここから下だけが「見た目」を決めている。盤面のデータは読むだけで書き換えない。
+   あとで絵を差し替えるときは、この節だけを入れ替えればよい。
+   ========================================================================== */
+
+/* --- 絵の形の設定 --------------------------------------------------------- */
+
+const RENDER = {
+  SEAM: 1,    // ブロックとブロックの継ぎ目の太さ（画素）
+  CORNER: 2,  // ブロックの角の丸み（画素）
+};
+
+/* --- 色 ------------------------------------------------------------------ */
+
+const PALETTE = {
+  seam: '#191720',        // マスとマスの継ぎ目
+  skyTop: '#4aa8e8',
+  skyBottom: '#7fcbf2',
+  cloud: '#ffffff',
+  grass: '#6cbf3f',
+  grassDark: '#4b9130',
+  uiBack: '#0d0d14',
+  uiLine: '#e8ecf5',
+  uiText: '#e8ecf5',
+  uiDim: '#7b8398',
+  barFull: '#7fd44a',
+  barLow: '#e0553f',
+  barBack: '#2a2f3d',
+  hoverOk: '#ffffff',
+  hoverNg: '#b8434a',
+};
+
+// 深さ三段階の土（仕様 3.5：上層＝緑がかった茶／中層＝青灰／下層＝紫がかった茶）
+const SOIL_PAL = [
+  { base: '#7d6b3e', hi: '#9d8853', lo: '#544726', moss: '#7cae42' },
+  { base: '#4f5f78', hi: '#6b7c95', lo: '#333d4e', moss: '#5f9070' },
+  { base: '#66465c', hi: '#845f77', lo: '#43303c', moss: '#6f6389' },
+];
+
+// 掘った跡（暗い平らな面）。深さがわずかに残るだけで、基本は暗いグレー。
+const DUG_PAL = [
+  { face: '#3a3630', edge: '#242219' },
+  { face: '#343a45', edge: '#1f242c' },
+  { face: '#3b323f', edge: '#241e27' },
+];
+
+/* --- ドット文字 ----------------------------------------------------------- */
+
+const FONT_H = 7;
+const FONT = {
+  'ホ': ['...#...','#######','...#...','..###..','.#.#.#.','#..#..#','...#...'],
+  'ル': ['#....#.','#....#.','#....#.','.#...#.','.#...#.','..#..#.','.....##'],
+  'チ': ['....##.','.###...','#######','...#...','...#...','..#....','.##....'],
+  'カ': ['...#...','..#####','..#...#','#####.#','..#..#.','.#..#..','#..#...'],
+  'ラ': ['.#####.','.......','#######','.....#.','....#..','..##...','##.....'],
+  '0': ['.###.','#...#','#..##','#.#.#','##..#','#...#','.###.'],
+  '1': ['..#..','.##..','..#..','..#..','..#..','..#..','.###.'],
+  '2': ['.###.','#...#','....#','...#.','..#..','.#...','#####'],
+  '3': ['#####','...#.','..#..','...#.','....#','#...#','.###.'],
+  '4': ['...#.','..##.','.#.#.','#..#.','#####','...#.','...#.'],
+  '5': ['#####','#....','####.','....#','....#','#...#','.###.'],
+  '6': ['..##.','.#...','#....','####.','#...#','#...#','.###.'],
+  '7': ['#####','....#','...#.','..#..','..#..','..#..','..#..'],
+  '8': ['.###.','#...#','#...#','.###.','#...#','#...#','.###.'],
+  '9': ['.###.','#...#','#...#','.####','....#','...#.','.##..'],
+  '/': ['....#','....#','...#.','..#..','.#...','#....','#....'],
+  ' ': ['...','...','...','...','...','...','...'],
+};
+
+// 看板用のごく小さいラテン文字（3〜4×5）
+const TINY = {
+  'I': ['###','.#.','.#.','.#.','###'],
+  'N': ['#..#','##.#','#.##','#..#','#..#'],
+};
+
+/* --- 描画の下請け --------------------------------------------------------- */
+
+function makeGfx(ctx) {
+  const g = {
+    ctx,
+    rect(x, y, w, h, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x | 0, y | 0, w | 0, h | 0);
+    },
+    /** 角の丸い（面取りした）四角。ドットのまま丸くするので円弧は使わない。 */
+    roundRect(x, y, w, h, r, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x + r, y, w - 2 * r, h);
+      ctx.fillRect(x, y + r, r, h - 2 * r);
+      ctx.fillRect(x + w - r, y + r, r, h - 2 * r);
+    },
+    frame(x, y, w, h, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, w, 1);
+      ctx.fillRect(x, y + h - 1, w, 1);
+      ctx.fillRect(x, y, 1, h);
+      ctx.fillRect(x + w - 1, y, 1, h);
+    },
+    /** 三角の山 */
+    tri(cx, baseY, halfW, h, color) {
+      ctx.fillStyle = color;
+      for (let i = 0; i < h; i++) {
+        const w = Math.max(1, Math.round(halfW * (i + 1) / h));
+        ctx.fillRect(cx - w, baseY - h + i, w * 2, 1);
+      }
+    },
+    /** ドット文字を並べる。戻り値は描いた幅。 */
+    text(str, x, y, color, table) {
+      const tbl = table || FONT;
+      ctx.fillStyle = color;
+      let cx = x;
+      for (const ch of str) {
+        const glyph = tbl[ch];
+        if (!glyph) { cx += 6; continue; }
+        for (let row = 0; row < glyph.length; row++) {
+          const line = glyph[row];
+          for (let col = 0; col < line.length; col++) {
+            if (line[col] === '#') ctx.fillRect(cx + col, y + row, 1, 1);
+          }
+        }
+        cx += glyph[0].length + 1;
+      }
+      return cx - x;
+    },
+  };
+  return g;
+}
+
+/** 位置から決まる、毎回同じ値を返す 0〜1 の乱数もどき（土の質感用） */
+function noise(c, r, salt) {
+  let h = (c * 374761393) ^ (r * 668265263) ^ ((salt || 0) * 2246822519);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/* --- 盤面の絵 ------------------------------------------------------------- */
+
+class Renderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.ctx.imageSmoothingEnabled = false;
+    this.g = makeGfx(this.ctx);
+
+    // 盤面は変わったときだけ描き直して、あとは貼るだけにする
+    this.layer = document.createElement('canvas');
+    this.layer.width = SCREEN_W;
+    this.layer.height = CONFIG.ROWS * CONFIG.TILE;
+    this.layerCtx = this.layer.getContext('2d');
+    this.layerCtx.imageSmoothingEnabled = false;
+    this.layerG = makeGfx(this.layerCtx);
+    this.layerVersion = -1;
+  }
+
+  draw(board, hover) {
+    if (this.layerVersion !== board.version) {
+      this.drawBoardLayer(board);
+      this.layerVersion = board.version;
+    }
+    const ctx = this.ctx;
+    ctx.clearRect(0, 0, SCREEN_W, SCREEN_H);
+    ctx.drawImage(this.layer, 0, 0);
+    this.drawHover(board, hover);
+    this.drawUI(board);
+  }
+
+  /* -- 空と地上 -- */
+  drawSky(g) {
+    g.rect(0, 0, SCREEN_W, GROUND_Y, PALETTE.skyBottom);
+    g.rect(0, 0, SCREEN_W, Math.round(GROUND_Y * 0.55), PALETTE.skyTop);
+
+    // 雲
+    const cloud = (x, y, s) => {
+      g.rect(x, y + s, s * 6, s * 2, PALETTE.cloud);
+      g.rect(x + s, y, s * 4, s * 2, PALETTE.cloud);
+      g.rect(x + s * 3, y - s, s * 3, s * 2, PALETTE.cloud);
+    };
+    cloud(28, 14, 3);
+    cloud(300, 8, 2);
+    cloud(470, 18, 3);
+
+    // 遠くの山
+    g.tri(360, GROUND_Y, 46, 34, '#3f6a72');
+    g.tri(420, GROUND_Y, 60, 44, '#4b7b82');
+    g.tri(420, GROUND_Y - 30, 20, 14, '#cfe6ea');
+    g.tri(520, GROUND_Y, 44, 30, '#3f6a72');
+
+    // 城（右手）
+    this.drawCastle(g, 468, GROUND_Y);
+
+    // 家と宿屋
+    this.drawHouse(g, 214, GROUND_Y, '#c8503f');
+    this.drawInn(g, 262, GROUND_Y);
+
+    // 木
+    for (const x of [44, 78, 180, 320, 566, 594]) this.drawTree(g, x, GROUND_Y);
+
+    // 草の生えた地面の上端（土の一番上の行に草をかぶせる）
+    g.rect(0, GROUND_Y, SCREEN_W, 1, PALETTE.grass);
+  }
+
+  drawHouse(g, x, baseY, roofColor) {
+    g.rect(x, baseY - 15, 26, 15, '#dcc09a');
+    g.rect(x, baseY - 15, 26, 1, '#b39a78');
+    for (let i = 0; i < 8; i++) {
+      g.rect(x - 3 + i, baseY - 15 - i, 32 - i * 2, 1, roofColor);
+    }
+    g.rect(x + 4, baseY - 9, 6, 6, '#8fd4f0');
+    g.frame(x + 4, baseY - 9, 6, 6, '#7a6144');
+    g.rect(x + 16, baseY - 10, 7, 10, '#6b4423');
+    g.rect(x + 21, baseY - 5, 1, 1, '#e8d98a');
+  }
+
+  drawInn(g, x, baseY) {
+    g.rect(x, baseY - 19, 30, 19, '#e2cfa8');
+    for (let i = 0; i < 9; i++) {
+      g.rect(x - 3 + i, baseY - 19 - i, 36 - i * 2, 1, '#3f7fc0');
+    }
+    g.rect(x + 3, baseY - 13, 7, 6, '#8fd4f0');
+    g.rect(x + 20, baseY - 12, 8, 12, '#6b4423');
+    // INN の看板
+    g.rect(x + 30, baseY - 24, 2, 10, '#6b4423');
+    g.rect(x + 26, baseY - 32, 20, 10, '#f2e6c4');
+    g.frame(x + 26, baseY - 32, 20, 10, '#6b4423');
+    g.text('I', x + 29, baseY - 30, '#3a2a18', TINY);
+    g.text('N', x + 34, baseY - 30, '#3a2a18', TINY);
+    g.text('N', x + 39, baseY - 30, '#3a2a18', TINY);
+  }
+
+  drawTree(g, x, baseY) {
+    g.rect(x - 1, baseY - 10, 3, 10, '#6b4b2a');
+    g.roundRect(x - 8, baseY - 26, 17, 17, 4, '#3f8f36');
+    g.roundRect(x - 6, baseY - 25, 11, 8, 3, '#59ab45');
+  }
+
+  drawCastle(g, x, baseY) {
+    g.rect(x, baseY - 26, 44, 26, '#9aa3ae');
+    g.rect(x, baseY - 26, 44, 2, '#c2c9d2');
+    // 狭間
+    for (let i = 0; i < 6; i++) g.rect(x + i * 8, baseY - 31, 5, 5, '#9aa3ae');
+    // 塔
+    g.rect(x + 34, baseY - 40, 12, 14, '#8b939e');
+    for (let i = 0; i < 3; i++) g.rect(x + 34 + i * 5, baseY - 44, 3, 4, '#8b939e');
+    g.rect(x + 45, baseY - 52, 1, 9, '#6c737d');
+    g.rect(x + 46, baseY - 52, 8, 5, '#c8503f');
+    // 窓
+    g.rect(x + 8, baseY - 18, 4, 6, '#2f3844');
+    g.rect(x + 20, baseY - 18, 4, 6, '#2f3844');
+    g.rect(x + 18, baseY - 10, 8, 10, '#4a3a2a');
+  }
+
+  drawEntrance(g, cellX, baseY) {
+    const T = CONFIG.TILE;
+    const cx = cellX + T / 2; // 入口のマスの中心
+
+    // 左右の岩
+    g.roundRect(cx - 24, baseY - 18, 14, 19, 3, '#7c7568');
+    g.roundRect(cx - 22, baseY - 17, 9, 6, 2, '#968f80');
+    g.roundRect(cx + 10, baseY - 21, 15, 22, 3, '#7c7568');
+    g.roundRect(cx + 12, baseY - 20, 10, 7, 2, '#968f80');
+    // かぶさる岩
+    g.roundRect(cx - 18, baseY - 27, 36, 12, 4, '#6d6659');
+    g.roundRect(cx - 15, baseY - 26, 26, 5, 2, '#8b8474');
+    g.rect(cx - 16, baseY - 16, 32, 2, '#514c42');
+    // 口（奥は暗い）
+    g.roundRect(cx - 11, baseY - 16, 22, 17, 5, '#171420');
+    g.rect(cx - 8, baseY - 3, 16, 4, '#171420');
+  }
+
+  /* -- 土と掘った跡 -- */
+  drawSoilCell(g, board, c, r) {
+    const T = CONFIG.TILE;
+    const S = RENDER.SEAM, CR = RENDER.CORNER;
+    const x = c * T, y = r * T;
+    const bw = T - S;                 // ブロックの一辺
+    const p = SOIL_PAL[board.tierOf(r)];
+
+    g.rect(x, y, T, T, PALETTE.seam); // 継ぎ目が見えるように下地
+    g.roundRect(x, y, bw, bw, CR, p.base);
+
+    // 上と左に明かり、下と右に影
+    g.rect(x + CR, y, bw - CR * 2, 1, p.hi);
+    g.rect(x, y + CR, 1, bw - CR * 2, p.hi);
+    g.rect(x + CR, y + bw - 1, bw - CR * 2, 1, p.lo);
+    g.rect(x + bw - 1, y + CR, 1, bw - CR * 2, p.lo);
+
+    // 粒（均一な色面にしない）
+    for (let i = 0; i < 4; i++) {
+      const nx = 2 + Math.floor(noise(c, r, i * 2 + 1) * (bw - 5));
+      const ny = 2 + Math.floor(noise(c, r, i * 2 + 2) * (bw - 5));
+      const dark = noise(c, r, i + 40) < 0.55;
+      g.rect(x + nx, y + ny, 1 + (i === 0 ? 1 : 0), 1, dark ? p.lo : p.hi);
+    }
+
+    const above = board.get(c, r - 1);
+    if (above === CELL.SKY) {
+      // 地表：草をかぶせる
+      g.rect(x + CR, y, bw - CR * 2, 2, PALETTE.grass);
+      g.rect(x, y + 1, bw, 3, PALETTE.grass);
+      g.rect(x, y + 4, bw, 1, PALETTE.grassDark);
+      for (let i = 0; i < 3; i++) {
+        if (noise(c, r, 90 + i) < 0.5) continue;
+        const gx = x + 2 + Math.floor(noise(c, r, 100 + i) * (bw - 4));
+        g.rect(gx, y - 2, 1, 2, PALETTE.grass);
+      }
+    } else if (above === CELL.DUG) {
+      // 掘った跡に面した上端にコケ
+      for (let i = 0; i < 4; i++) {
+        if (noise(c, r, 120 + i) < 0.62) continue;
+        const gx = x + 2 + Math.floor(noise(c, r, 130 + i) * (bw - 4));
+        g.rect(gx, y, 1 + (noise(c, r, 140 + i) < 0.4 ? 1 : 0), 1, p.moss);
+      }
+    }
+  }
+
+  drawDugCell(g, board, c, r) {
+    const T = CONFIG.TILE;
+    const x = c * T, y = r * T;
+    const p = DUG_PAL[board.tierOf(r)];
+
+    // 穴ではなく、ブロックが剥がれて奥の壁が見えている面
+    g.rect(x, y, T, T, p.face);
+
+    // 土に接している側だけ、奥まって見えるように少し暗くする
+    if (board.get(c, r - 1) === CELL.SOIL) g.rect(x, y, T, 2, p.edge);
+    if (board.get(c - 1, r) === CELL.SOIL) g.rect(x, y, 1, T, p.edge);
+    if (board.get(c + 1, r) === CELL.SOIL) g.rect(x + T - 1, y, 1, T, p.edge);
+    if (board.get(c, r + 1) === CELL.SOIL) g.rect(x, y + T - 1, T, 1, p.edge);
+
+    // ごくわずかな粒（真っ平らだと板に見えるため）
+    for (let i = 0; i < 2; i++) {
+      if (noise(c, r, 200 + i) < 0.6) continue;
+      const nx = 2 + Math.floor(noise(c, r, 210 + i) * (T - 4));
+      const ny = 2 + Math.floor(noise(c, r, 220 + i) * (T - 4));
+      g.rect(x + nx, y + ny, 1, 1, p.edge);
+    }
+  }
+
+  drawBoardLayer(board) {
+    const g = this.layerG;
+    this.layerCtx.clearRect(0, 0, this.layer.width, this.layer.height);
+    this.drawSky(g);
+    for (let r = board.skyRows; r < board.rows; r++) {
+      for (let c = 0; c < board.cols; c++) {
+        const t = board.get(c, r);
+        if (t === CELL.SOIL) this.drawSoilCell(g, board, c, r);
+        else if (t === CELL.DUG) this.drawDugCell(g, board, c, r);
+      }
+    }
+    // 入口の口は土より前に出す
+    this.drawEntrance(g, CONFIG.ENTRANCE_COL * CONFIG.TILE, GROUND_Y);
+  }
+
+  /* -- 触っているマスの目印 -- */
+  drawHover(board, hover) {
+    if (!hover) return;
+    const T = CONFIG.TILE;
+    const { c, r } = hover;
+    if (!board.inBounds(c, r) || r < board.skyRows) return;
+    const ok = board.isDiggable(c, r) && board.hasPower();
+    const color = ok ? PALETTE.hoverOk : PALETTE.hoverNg;
+    const g = this.g;
+    const x = c * T, y = r * T;
+    // 四隅だけの枠（盤面を隠さない）
+    for (const [ox, oy, dx, dy] of [[0, 0, 1, 1], [T - 1, 0, -1, 1], [0, T - 1, 1, -1], [T - 1, T - 1, -1, -1]]) {
+      g.rect(x + ox, y + oy, dx * 4, 1, color);
+      g.rect(x + ox, y + oy, 1, dy * 4, color);
+    }
+  }
+
+  /* -- UI（画面の下端の帯。盤面には重ねない） -- */
+  drawUI(board) {
+    const g = this.g;
+    const top = CONFIG.ROWS * CONFIG.TILE;
+    g.rect(0, top, SCREEN_W, CONFIG.UI_BAR_H, PALETTE.uiBack);
+    g.rect(0, top, SCREEN_W, 1, '#2b3040');
+
+    const bw = 152, bh = 22;
+    const bx = SCREEN_W - bw - 4;
+    const by = top + 3;
+    g.frame(bx, by, bw, bh, PALETTE.uiLine);
+
+    this.drawPickIcon(g, bx + 4, by + 6);
+    g.text('ホルチカラ', bx + 16, by + 3, PALETTE.uiText);
+
+    const cur = Math.floor(board.digPower);
+    g.text(String(cur) + '/' + String(board.digMax), bx + 64, by + 3, PALETTE.uiDim);
+
+    const barX = bx + 16, barY = by + 13, barW = bw - 20, barH = 5;
+    g.rect(barX, barY, barW, barH, PALETTE.barBack);
+    const ratio = board.digPower / board.digMax;
+    const fill = Math.round((barW - 2) * ratio);
+    g.rect(barX + 1, barY + 1, fill, barH - 2, ratio < 0.2 ? PALETTE.barLow : PALETTE.barFull);
+    g.frame(barX, barY, barW, barH, '#4a5164');
+  }
+
+  drawPickIcon(g, x, y) {
+    const head = '#c9d0da', wood = '#a2743f';
+    const rows = [
+      '..#####..',
+      '.##...##.',
+      '#...#...#',
+      '....#....',
+      '...#.....',
+      '..#......',
+      '.#.......',
+      '#........',
+    ];
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < rows[r].length; c++) {
+        if (rows[r][c] !== '#') continue;
+        g.rect(x + c, y + r - 4, 1, 1, r < 3 ? head : wood);
+      }
+    }
+  }
+}
+
+/* ============================================================================
+   [4] 操作と進行
+   ========================================================================== */
+
+const canvas = document.getElementById('screen');
+canvas.width = SCREEN_W;
+canvas.height = SCREEN_H;
+
+const board = new Board(CONFIG);
+const renderer = new Renderer(canvas);
+
+let hover = null;
+let pointerDown = false;
+
+function fitToWindow() {
+  const availW = window.innerWidth - 24;
+  const availH = window.innerHeight - 60;
+  let scale = Math.min(availW / SCREEN_W, availH / SCREEN_H);
+  if (scale >= 1) scale = Math.floor(scale); // 整数倍ならドットが崩れない
+  scale = Math.max(0.5, scale);
+  canvas.style.width = Math.round(SCREEN_W * scale) + 'px';
+  canvas.style.height = Math.round(SCREEN_H * scale) + 'px';
+}
+window.addEventListener('resize', fitToWindow);
+fitToWindow();
+
+function toCell(ev) {
+  const rect = canvas.getBoundingClientRect();
+  const px = (ev.clientX - rect.left) * (SCREEN_W / rect.width);
+  const py = (ev.clientY - rect.top) * (SCREEN_H / rect.height);
+  return { c: Math.floor(px / CONFIG.TILE), r: Math.floor(py / CONFIG.TILE) };
+}
+
+canvas.addEventListener('pointermove', (ev) => {
+  hover = toCell(ev);
+  if (pointerDown) board.dig(hover.c, hover.r);
+});
+canvas.addEventListener('pointerleave', () => { hover = null; });
+canvas.addEventListener('pointerdown', (ev) => {
+  canvas.setPointerCapture(ev.pointerId);
+  pointerDown = true;
+  const cell = toCell(ev);
+  hover = cell;
+  board.dig(cell.c, cell.r);
+});
+canvas.addEventListener('pointerup', () => { pointerDown = false; });
+canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  board.update(dt);
+  renderer.draw(board, hover);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
