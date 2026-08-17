@@ -43,8 +43,9 @@
 <div id="wrap">
   <canvas id="screen"></canvas>
   <p id="help">
-    土のマスを <b>クリック</b>／<b>ドラッグ</b> で掘る。すでに掘られたマスに上下左右で隣り合う土だけが掘れる。<br>
-    掘るたびに「ホルチカラ」が減り、時間で少しずつ回復する。0 のときは掘れない。
+    土のマスを <b>左クリック</b>／<b>ドラッグ</b> で掘る。すでに掘られたマスに上下左右で隣り合う土だけが掘れる。<br>
+    掘るたびに「ホルチカラ」が減り、時間で少しずつ回復する。0 のときは掘れない。<br>
+    上下に動かす：<b>ホイール</b>／<b>右ドラッグ</b>／<b>↑↓・W/S</b>／<b>PageUp・PageDown</b>／<b>Home</b>（地上へ）・<b>End</b>（最深部へ）
   </p>
 </div>
 
@@ -58,24 +59,31 @@
 
 const CONFIG = {
   TILE: 16,            // 一マスの大きさ（描画上の画素数）
-  COLS: 38,            // 盤面の横のマス数（仕様 3.5：横35〜40）
-  ROWS: 24,            // 盤面の縦のマス数（仕様 3.5：縦20〜26）
+  COLS: 38,            // 盤面の横のマス数（横は固定。横スクロールはしない）
+  ROWS: 84,            // 盤面の縦のマス数（地上を含む。深さの上限）〔仮〕
+  VIEW_ROWS: 24,       // 一度に画面へ映す縦のマス数
   SKY_ROWS: 4,         // 上から何マスぶんを地上（空）とするか
-  DEPTH_TIERS: 3,      // 深さによる土の色の段階数（仕様 3.5：三段階でよい）
+  DEPTH_TIERS: 3,      // 深さによる土の色の段階数（行数が増えても三等分）
 
   ENTRANCE_COL: 9,     // 入口のある列
   START_DUG_DEPTH: 3,  // 最初に入口の下を何マス掘っておくか
 
-  DIG_MAX: 20,         // 掘る力の上限〔仮〕
+  DIG_MAX: 40,         // 掘る力の上限〔仮〕
   DIG_COST: 1,         // 一マス掘るのに使う量〔仮〕
-  DIG_REGEN_PER_SEC: 0.7, // 一秒あたりの回復量〔仮〕
+  DIG_REGEN_PER_SEC: 3.0, // 一秒あたりの回復量〔仮〕
 
-  UI_BAR_H: 28,        // 盤面の下に置くUI帯の高さ（盤面には重ねない）
+  FOLLOW_MARGIN_ROWS: 3,     // カーソルが上端・下端から何マス以内で画面が追従するか
+  CAMERA_LERP: 10,           // 画面が目標へ寄る速さ（大きいほど速い）
+  SCROLL_WHEEL_ROWS: 2,   // ホイール一段でずらすマス数
+  SCROLL_KEY_ROWS: 6,     // 矢印キー一回でずらすマス数
+  RULER_W: 6,             // 左端の深さの目盛りの幅（画素）
 };
 
 const SCREEN_W = CONFIG.COLS * CONFIG.TILE;
-const SCREEN_H = CONFIG.ROWS * CONFIG.TILE + CONFIG.UI_BAR_H;
-const GROUND_Y = CONFIG.SKY_ROWS * CONFIG.TILE; // 地面の高さ（画素）
+const SCREEN_H = CONFIG.VIEW_ROWS * CONFIG.TILE; // 盤面を下端まで使う（黒帯なし）
+const WORLD_H = CONFIG.ROWS * CONFIG.TILE;       // 盤面全体の高さ（画素）
+const MAX_CAM = WORLD_H - SCREEN_H;              // 画面をずらせる限界
+const GROUND_Y = CONFIG.SKY_ROWS * CONFIG.TILE;  // 地面の高さ（盤面全体の中での画素）
 
 /* ============================================================================
    [2] 盤面のデータ
@@ -97,7 +105,9 @@ class Board {
     this.digRegen = cfg.DIG_REGEN_PER_SEC;
     this.digPower = cfg.DIG_MAX;
 
-    this.version = 0; // 盤面が変わるたびに増える（絵の作り直しの合図）
+    // 絵の作り直しの合図。全部描き直すのは重いので、変わったマスだけを渡す。
+    this.version = 0;
+    this.dirty = new Set();
 
     this.cells = new Uint8Array(this.cols * this.rows);
     for (let r = 0; r < this.rows; r++) {
@@ -143,8 +153,16 @@ class Board {
     this.cells[this.idx(c, r)] = CELL.DUG;
     this.digPower -= this.digCost;
     this.version++;
+    // 掘ったマスと、その隣（縁の影とコケが変わる）を描き直す
+    for (const [dc, dr] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      const nc = c + dc, nr = r + dr;
+      if (this.inBounds(nc, nr) && nr >= this.skyRows) this.dirty.add(this.idx(nc, nr));
+    }
     return true;
   }
+
+  /** 深さ（地表を0としたマス数） */
+  depthOf(r) { return Math.max(0, r - this.skyRows); }
 
   update(dt) {
     this.digPower = Math.min(this.digMax, this.digPower + this.digRegen * dt);
@@ -207,6 +225,8 @@ const FONT = {
   'チ': ['....##.','.###...','#######','...#...','...#...','..#....','.##....'],
   'カ': ['...#...','..#####','..#...#','#####.#','..#..#.','.#..#..','#..#...'],
   'ラ': ['.#####.','.......','#######','.....#.','....#..','..##...','##.....'],
+  'フ': ['#####..','....#..','....#..','...#...','..#....','.#.....','#......'],
+  'サ': ['.#...#.','.#...#.','#######','.....#.','.....#.','....#..','.###...'],
   '0': ['.###.','#...#','#..##','#.#.#','##..#','#...#','.###.'],
   '1': ['..#..','.##..','..#..','..#..','..#..','..#..','.###.'],
   '2': ['.###.','#...#','....#','...#.','..#..','.#...','#####'],
@@ -296,26 +316,49 @@ class Renderer {
     this.ctx.imageSmoothingEnabled = false;
     this.g = makeGfx(this.ctx);
 
-    // 盤面は変わったときだけ描き直して、あとは貼るだけにする
+    // 盤面全体を一枚の絵として持ち、画面にはその一部を切り出して貼る。
+    // 盤面が縦に長いので、毎回すべて描き直さず、変わったマスだけ描き直す。
     this.layer = document.createElement('canvas');
     this.layer.width = SCREEN_W;
-    this.layer.height = CONFIG.ROWS * CONFIG.TILE;
+    this.layer.height = WORLD_H;
     this.layerCtx = this.layer.getContext('2d');
     this.layerCtx.imageSmoothingEnabled = false;
     this.layerG = makeGfx(this.layerCtx);
-    this.layerVersion = -1;
+    this.built = false;
   }
 
-  draw(board, hover) {
-    if (this.layerVersion !== board.version) {
+  draw(board, hover, camY) {
+    if (!this.built) {
       this.drawBoardLayer(board);
-      this.layerVersion = board.version;
+      this.built = true;
+      board.dirty.clear();
+    } else if (board.dirty.size) {
+      this.redrawDirty(board);
+      board.dirty.clear();
     }
+
     const ctx = this.ctx;
+    const cam = Math.round(camY);
     ctx.clearRect(0, 0, SCREEN_W, SCREEN_H);
-    ctx.drawImage(this.layer, 0, 0);
-    this.drawHover(board, hover);
-    this.drawUI(board);
+    ctx.drawImage(this.layer, 0, cam, SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H);
+    this.drawHover(board, hover, cam);
+    this.drawDepthRuler(board, cam);
+    this.drawSurfaceMark(board, cam);
+    this.drawDigPower(board);
+  }
+
+  /** 変わったマスだけ描き直す */
+  redrawDirty(board) {
+    const g = this.layerG;
+    let touchesEntrance = false;
+    for (const i of board.dirty) {
+      const c = i % board.cols, r = (i / board.cols) | 0;
+      const t = board.cells[i];
+      if (t === CELL.SOIL) this.drawSoilCell(g, board, c, r);
+      else if (t === CELL.DUG) this.drawDugCell(g, board, c, r);
+      if (r < board.skyRows + 3 && Math.abs(c - board.entranceCol) < 4) touchesEntrance = true;
+    }
+    if (touchesEntrance) this.drawEntrance(g, CONFIG.ENTRANCE_COL * CONFIG.TILE, GROUND_Y);
   }
 
   /* -- 空と地上 -- */
@@ -506,7 +549,7 @@ class Renderer {
   }
 
   /* -- 触っているマスの目印 -- */
-  drawHover(board, hover) {
+  drawHover(board, hover, cam) {
     if (!hover) return;
     const T = CONFIG.TILE;
     const { c, r } = hover;
@@ -514,7 +557,7 @@ class Renderer {
     const ok = board.isDiggable(c, r) && board.hasPower();
     const color = ok ? PALETTE.hoverOk : PALETTE.hoverNg;
     const g = this.g;
-    const x = c * T, y = r * T;
+    const x = c * T, y = r * T - cam;
     // 四隅だけの枠（盤面を隠さない）
     for (const [ox, oy, dx, dy] of [[0, 0, 1, 1], [T - 1, 0, -1, 1], [0, T - 1, 1, -1], [T - 1, T - 1, -1, -1]]) {
       g.rect(x + ox, y + oy, dx * 4, 1, color);
@@ -522,16 +565,58 @@ class Renderer {
     }
   }
 
-  /* -- UI（画面の下端の帯。盤面には重ねない） -- */
-  drawUI(board) {
+  /* -- 左端の深さの目盛り。地上がどこにあるかを常に示す -- */
+  drawDepthRuler(board, cam) {
     const g = this.g;
-    const top = CONFIG.ROWS * CONFIG.TILE;
-    g.rect(0, top, SCREEN_W, CONFIG.UI_BAR_H, PALETTE.uiBack);
-    g.rect(0, top, SCREEN_W, 1, '#2b3040');
+    const w = CONFIG.RULER_W;
+    const toRuler = (worldY) => Math.round(worldY * SCREEN_H / WORLD_H);
 
+    g.rect(0, 0, w, SCREEN_H, 'rgba(8,8,14,0.72)');
+
+    // 深さの三段階を帯で示す
+    const under = board.rows - board.skyRows;
+    for (let t = 0; t < board.tiers; t++) {
+      const y0 = toRuler(GROUND_Y + Math.floor(under * t / board.tiers) * CONFIG.TILE);
+      const y1 = toRuler(GROUND_Y + Math.floor(under * (t + 1) / board.tiers) * CONFIG.TILE);
+      g.rect(1, y0, w - 2, y1 - y0, SOIL_PAL[t].base);
+    }
+    // 地上
+    g.rect(1, 0, w - 2, toRuler(GROUND_Y), PALETTE.skyTop);
+    g.rect(1, toRuler(GROUND_Y) - 1, w - 2, 1, PALETTE.grass);
+
+    // いま見ている範囲
+    const vy = toRuler(cam);
+    const vh = Math.max(3, toRuler(cam + SCREEN_H) - vy);
+    g.frame(0, vy, w, vh, '#ffffff');
+    g.rect(w - 1, 0, 1, SCREEN_H, '#000000');
+  }
+
+  /* -- 地上がどちらにあるかの目印と、今の深さ -- */
+  drawSurfaceMark(board, cam) {
+    const g = this.g;
+    const x = CONFIG.RULER_W + 3;
+
+    if (cam > 0) {
+      // 地上が画面の上に外れている：上向きの矢印と、地表までのマス数
+      g.rect(x, 1, 62, 11, 'rgba(8,8,14,0.72)');
+      for (let i = 0; i < 4; i++) g.rect(x + 4 - i, 3 + i, 1 + i * 2, 1, PALETTE.grass);
+      g.text('フカサ', x + 12, 3, PALETTE.uiText);
+      g.text(String(Math.round(cam / CONFIG.TILE)), x + 38, 3, PALETTE.uiDim);
+    } else {
+      g.rect(x, 1, 40, 11, 'rgba(8,8,14,0.72)');
+      g.text('フカサ', x + 3, 3, PALETTE.uiText);
+      g.text('0', x + 29, 3, PALETTE.uiDim);
+    }
+  }
+
+  /* -- 掘る力の残量（右下。盤面の上に重ねる） -- */
+  drawDigPower(board) {
+    const g = this.g;
     const bw = 152, bh = 22;
     const bx = SCREEN_W - bw - 4;
-    const by = top + 3;
+    const by = SCREEN_H - bh - 4;
+
+    g.rect(bx, by, bw, bh, 'rgba(8,8,14,0.78)');
     g.frame(bx, by, bw, bh, PALETTE.uiLine);
 
     this.drawPickIcon(g, bx + 4, by + 6);
@@ -580,8 +665,36 @@ canvas.height = SCREEN_H;
 const board = new Board(CONFIG);
 const renderer = new Renderer(canvas);
 
-let hover = null;
-let pointerDown = false;
+let pointerX = null;   // いま指している画面上の位置（画素）
+let pointerY = null;
+let hover = null;      // それが盤面全体のどのマスか
+let digging = false;   // 左ボタンで掘っている最中か
+let panning = null;    // 右ボタン等でつかんで動かしている最中の情報
+
+// 画面を縦にずらす量（画素）。camY が今の位置、camTarget が寄っていく先。
+let camY = 0;
+let camTarget = 0;
+
+const clampCam = (v) => Math.max(0, Math.min(MAX_CAM, v));
+
+function scrollBy(rows) {
+  camTarget = clampCam(camTarget + rows * CONFIG.TILE);
+}
+
+/**
+ * 一マス掘る。掘れた場所が画面の上端・下端に近ければ、画面を一マスぶんずらす。
+ * 追従を「掘れたとき」に紐づけているのは、時間で追従させると
+ * 掘る速さより画面が速く動き、カーソルが掘れる場所から離れてしまうため。
+ */
+function digAt(c, r) {
+  if (!board.dig(c, r)) return false;
+  if (pointerY !== null) {
+    const m = CONFIG.FOLLOW_MARGIN_ROWS * CONFIG.TILE;
+    if (pointerY < m) camTarget = clampCam(camTarget - CONFIG.TILE);
+    else if (pointerY > SCREEN_H - m) camTarget = clampCam(camTarget + CONFIG.TILE);
+  }
+  return true;
+}
 
 function fitToWindow() {
   const availW = window.innerWidth - 24;
@@ -595,34 +708,86 @@ function fitToWindow() {
 window.addEventListener('resize', fitToWindow);
 fitToWindow();
 
-function toCell(ev) {
+/** ブラウザの座標を、画面（608×384）の画素に直す */
+function toScreen(ev) {
   const rect = canvas.getBoundingClientRect();
-  const px = (ev.clientX - rect.left) * (SCREEN_W / rect.width);
-  const py = (ev.clientY - rect.top) * (SCREEN_H / rect.height);
-  return { c: Math.floor(px / CONFIG.TILE), r: Math.floor(py / CONFIG.TILE) };
+  return {
+    x: (ev.clientX - rect.left) * (SCREEN_W / rect.width),
+    y: (ev.clientY - rect.top) * (SCREEN_H / rect.height),
+  };
+}
+
+/** 画面の画素を、盤面全体でのマス目に直す。画面をずらした分だけ足す。 */
+function updateHover() {
+  if (pointerX === null) { hover = null; return; }
+  hover = {
+    c: Math.floor(pointerX / CONFIG.TILE),
+    r: Math.floor((pointerY + camY) / CONFIG.TILE),
+  };
 }
 
 canvas.addEventListener('pointermove', (ev) => {
-  hover = toCell(ev);
-  if (pointerDown) board.dig(hover.c, hover.r);
+  const p = toScreen(ev);
+  pointerX = p.x; pointerY = p.y;
+  if (panning) {
+    camTarget = clampCam(panning.camAt - (pointerY - panning.y));
+    camY = camTarget;
+    updateHover();
+    return;
+  }
+  updateHover();
+  if (digging) digAt(hover.c, hover.r);
 });
-canvas.addEventListener('pointerleave', () => { hover = null; });
+
+canvas.addEventListener('pointerleave', () => { pointerX = null; pointerY = null; hover = null; });
+
 canvas.addEventListener('pointerdown', (ev) => {
   canvas.setPointerCapture(ev.pointerId);
-  pointerDown = true;
-  const cell = toCell(ev);
-  hover = cell;
-  board.dig(cell.c, cell.r);
+  const p = toScreen(ev);
+  pointerX = p.x; pointerY = p.y;
+  if (ev.button !== 0) {
+    // 左以外のボタンでつかんで上下に動かす
+    panning = { y: pointerY, camAt: camTarget };
+    return;
+  }
+  digging = true;
+  updateHover();
+  digAt(hover.c, hover.r);
 });
-canvas.addEventListener('pointerup', () => { pointerDown = false; });
+
+canvas.addEventListener('pointerup', () => { digging = false; panning = null; });
 canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+canvas.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  const dir = Math.sign(ev.deltaY) || 0;
+  scrollBy(dir * CONFIG.SCROLL_WHEEL_ROWS);
+}, { passive: false });
+
+window.addEventListener('keydown', (ev) => {
+  const k = ev.key;
+  if (k === 'ArrowUp' || k === 'w') scrollBy(-CONFIG.SCROLL_KEY_ROWS);
+  else if (k === 'ArrowDown' || k === 's') scrollBy(CONFIG.SCROLL_KEY_ROWS);
+  else if (k === 'PageUp') scrollBy(-CONFIG.VIEW_ROWS);
+  else if (k === 'PageDown') scrollBy(CONFIG.VIEW_ROWS);
+  else if (k === 'Home') camTarget = 0;
+  else if (k === 'End') camTarget = MAX_CAM;
+  else return;
+  ev.preventDefault();
+});
 
 let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
+
   board.update(dt);
-  renderer.draw(board, hover);
+  camY += (camTarget - camY) * Math.min(1, dt * CONFIG.CAMERA_LERP);
+  if (Math.abs(camTarget - camY) < 0.4) camY = camTarget;
+  updateHover(); // 画面が動けば、同じ場所を指していても別のマスになる
+  if (digging && hover) digAt(hover.c, hover.r);
+
+  renderer.draw(board, hover, camY);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
