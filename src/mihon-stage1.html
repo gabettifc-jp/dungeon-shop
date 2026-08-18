@@ -1,0 +1,2153 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ダンジョン経営ゲーム（仮）／見本</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #0b0b10;
+    color: #9aa0b0;
+    font-family: sans-serif;
+  }
+  #layout {
+    display: flex;
+    gap: 12px;
+    padding: 10px;
+    box-sizing: border-box;
+    align-items: flex-start;
+    justify-content: center;
+  }
+  #wrap {
+    display: flex;
+    align-items: center;
+    flex-direction: column;
+    gap: 8px;
+  }
+  #panel {
+    width: 268px;
+    flex: 0 0 268px;
+    max-height: calc(100vh - 20px);
+    overflow-y: auto;
+    font-size: 11px;
+    background: #14141c;
+    border: 1px solid #2a2a38;
+    border-radius: 4px;
+    padding: 6px;
+    box-sizing: border-box;
+  }
+  #panel details { border-top: 1px solid #23232f; }
+  #panel summary {
+    cursor: pointer;
+    padding: 5px 2px;
+    color: #cfd4e0;
+    font-weight: bold;
+    user-select: none;
+  }
+  .knob { display: flex; align-items: center; gap: 4px; padding: 1px 2px; }
+  .kname { flex: 0 0 118px; color: #8c93a6; line-height: 1.2; }
+  .knob input[type=range] { flex: 1 1 auto; min-width: 0; height: 14px; }
+  .kval { flex: 0 0 38px; text-align: right; color: #e8ecf5; font-variant-numeric: tabular-nums; }
+  .chk { display: block; padding: 2px; color: #a8aebd; cursor: pointer; }
+  .modes { display: flex; gap: 4px; flex-wrap: wrap; padding: 2px 0 6px; }
+  .modes button {
+    flex: 1 1 auto;
+    background: #1e1e2a;
+    color: #a8aebd;
+    border: 1px solid #33334a;
+    border-radius: 3px;
+    padding: 5px 2px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .modes button.on { background: #34506e; color: #fff; border-color: #5d8ec0; }
+  canvas#screen {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    display: block;
+    cursor: crosshair;
+    background: #000;
+  }
+  #help {
+    font-size: 12px;
+    line-height: 1.7;
+    text-align: center;
+    margin: 0;
+    max-width: 90vw;
+  }
+  #help b { color: #cfd4e0; }
+</style>
+</head>
+<body>
+<div id="layout">
+  <div id="wrap">
+    <canvas id="screen"></canvas>
+    <p id="help">
+      <b>1</b> 掘る（ドラッグ可）／<b>2</b> 湧き場所を置く／<b>3</b> 宝箱を置く。すでに置いた所をもう一度押すと取り除く。<br>
+      掘れるのは、すでに掘られたマスに上下左右で隣り合う土だけ。掘るたびに「ホルチカラ」が減り、時間で回復する。<br>
+      上下に動かす：<b>ホイール</b>／<b>右ドラッグ</b>／<b>↑↓・W/S</b>／<b>PageUp・PageDown</b>／<b>Home</b>（地上へ）・<b>End</b>（最深部へ）<br>
+      冒険者は、置いてある宝の最大レアリティが下限以上のときだけ入ってくる。まず宝箱を置くこと。
+    </p>
+  </div>
+  <div id="panel"></div>
+</div>
+
+<script>
+"use strict";
+
+/* ============================================================================
+   [1] 定数
+   一マスの大きさ・盤面のマス数など、あとから触る数値はすべてここに置く。
+   ========================================================================== */
+
+const CONFIG = {
+  TILE: 16,            // 一マスの大きさ（描画上の画素数）
+  COLS: 38,            // 盤面の横のマス数（横は固定。横スクロールはしない）
+  ROWS: 84,            // 盤面の縦のマス数（地上を含む。深さの上限）〔仮〕
+  VIEW_ROWS: 24,       // 一度に画面へ映す縦のマス数
+  SKY_ROWS: 4,         // 上から何マスぶんを地上（空）とするか
+  DEPTH_TIERS: 3,      // 深さによる土の色の段階数（行数が増えても三等分）
+
+  ENTRANCE_COL: 9,     // 入口のある列
+  START_DUG_DEPTH: 3,  // 最初に入口の下を何マス掘っておくか
+
+  DIG_MAX: 40,         // 掘る力の上限〔仮〕
+  DIG_COST: 1,         // 一マス掘るのに使う量〔仮〕
+  DIG_REGEN_PER_SEC: 3.0, // 一秒あたりの回復量〔仮〕
+
+  FOLLOW_MARGIN_ROWS: 3,     // カーソルが上端・下端から何マス以内で画面が追従するか
+  CAMERA_LERP: 10,           // 画面が目標へ寄る速さ（大きいほど速い）
+  SCROLL_WHEEL_ROWS: 2,   // ホイール一段でずらすマス数
+  SCROLL_KEY_ROWS: 6,     // 矢印キー一回でずらすマス数
+  RULER_W: 6,             // 左端の深さの目盛りの幅（画素）
+};
+
+/* ----------------------------------------------------------------------------
+   つまみ（8章）。ここにある値は一つ残らず画面から動かせる。
+   ゲームの中では必ずこの表を読む。数値を直接書かないこと。
+   -------------------------------------------------------------------------- */
+
+const TUNE = {
+  // 全体
+  timeScale: 1.0,            // 全体の再生速度（0で止まる）
+
+  // 掘る
+  digMax: 40,                // 掘る力の上限
+  digRegen: 3.0,             // 掘る力の回復（毎秒）
+
+  // 冒険者が来る
+  partyIntervalSec: 14,      // 冒険者が入ってくる間隔（秒）
+  minRarity: 1,              // 冒険者が来なくなるレアリティの下限
+  numSenshi: 1,              // 一組の職業の構成：戦士
+  numTouzoku: 1,             //                   盗賊
+  numMahou: 1,               //                   魔法使い
+  numSouryo: 1,              //                   僧侶
+
+  // 冒険者の動き
+  advSpeed: 3.5,             // 冒険者の移動の速さ（マス／秒）
+  fleeSpeedMul: 1.5,         // 逃げるときの速さの倍率
+  visionRange: 5,            // 視界の範囲（マス）
+  openSec: 1.2,              // 宝箱を開けるのにかかる時間（秒）
+
+  // 冒険者の強さ（8章には無いが、直書きしないためにここに出す）
+  hpSenshi: 60, atkSenshi: 9,
+  hpTouzoku: 34, atkTouzoku: 6,
+  hpMahou: 28, atkMahou: 7,
+  hpSouryo: 40, atkSouryo: 4,
+  advAtkSec: 0.8,            // 冒険者の攻撃の間隔（秒）
+  healAmount: 8,             // 僧侶の回復量
+  healSec: 2.5,              // 僧侶の回復の間隔（秒）
+  healRange: 4,              // 僧侶の回復が届く距離（マス）
+  mageLineRange: 8,          // 魔法使いがまっすぐ攻撃する距離（マス）
+  mageLineMin: 3,            // その方向に何体いたら撃つか
+
+  // 満足
+  satisfyMax: 100,           // 満足の上限
+  gainKillSenshi: 20,        // 満足の上がり幅：戦士がモンスターを倒す
+  gainKillMahou: 12,         //                 魔法使いがモンスターを倒す（一体につき）
+  gainKillOther: 6,          //                 その他の職業がモンスターを倒す
+  gainTreasureTouzoku: 55,   //                 盗賊が宝箱を開ける
+  gainTreasureOther: 20,     //                 その他の職業が宝箱を開ける
+  gainAllyAlive: 3,          //                 僧侶：仲間一人が生き延びている（一定時間ごと）
+  allyTickSec: 4,            //                 その一定時間（秒）
+  gainDepth: 1.0,            //                 共通：深さを一マス更新するごと
+
+  // 帰る条件
+  fleeHpRatio: 0.3,          // 逃げ出す体力の割合
+  retreatAlive: 2,           // 撤退する残り人数（組の生存者がこれ以下）
+
+  // モンスター
+  spawnIntervalSec: 7,       // モンスターが湧く間隔（秒）
+  monsterPerSpawner: 3,      // 湧き場所ごとの上限
+  monsterHp: 16,
+  monsterAtk: 5,
+  monsterAtkSec: 1.0,        // モンスターの攻撃の間隔（秒）
+  monsterSpeed: 1.6,         // モンスターの移動の速さ（マス／秒）
+  monsterWander: 4,          // 湧き場所からどこまでうろつくか（マス）
+  monsterAggro: 4,           // 冒険者に気づく距離（マス）
+};
+
+/** 画面の出し入れ（デバッグ表示・画面外の見せ方の切り替え） */
+const SHOW = {
+  explore: false,   // 探索の規則のデバッグ表示
+  ruler: true,      // 深さ目盛りに冒険者とモンスターを点で出す
+  log: true,        // 出来事をドット文字で流す
+  bubble: true,     // 冒険者の吹き出し
+  strip: true,      // 上端の横帯
+};
+
+const SCREEN_W = CONFIG.COLS * CONFIG.TILE;
+const SCREEN_H = CONFIG.VIEW_ROWS * CONFIG.TILE; // 盤面を下端まで使う（黒帯なし）
+const WORLD_H = CONFIG.ROWS * CONFIG.TILE;       // 盤面全体の高さ（画素）
+const MAX_CAM = WORLD_H - SCREEN_H;              // 画面をずらせる限界
+const GROUND_Y = CONFIG.SKY_ROWS * CONFIG.TILE;  // 地面の高さ（盤面全体の中での画素）
+
+/* ============================================================================
+   [2] 盤面のデータ
+   ここは「何がどこにあるか」だけを持つ。絵のことは一切知らない。
+   ========================================================================== */
+
+const CELL = { SKY: 0, SOIL: 1, DUG: 2 };
+
+class Board {
+  constructor(cfg) {
+    this.cols = cfg.COLS;
+    this.rows = cfg.ROWS;
+    this.skyRows = cfg.SKY_ROWS;
+    this.tiers = cfg.DEPTH_TIERS;
+    this.entranceCol = cfg.ENTRANCE_COL;
+
+    this.digCost = cfg.DIG_COST;
+    this.digPower = TUNE.digMax;
+
+    // 絵の作り直しの合図。全部描き直すのは重いので、変わったマスだけを渡す。
+    this.version = 0;
+    this.dirty = new Set();
+
+    // 何番目に掘られたマスか。冒険者ごとの「侵入後に掘られたか」の判定に使う。
+    this.digSerial = 0;
+    this.dugAt = new Uint32Array(this.cols * this.rows);
+
+    this.cells = new Uint8Array(this.cols * this.rows);
+    for (let r = 0; r < this.rows; r++) {
+      for (let c = 0; c < this.cols; c++) {
+        this.cells[this.idx(c, r)] = (r < this.skyRows) ? CELL.SKY : CELL.SOIL;
+      }
+    }
+
+    // 入口と、その下の数マスを最初から掘っておく
+    for (let d = 0; d <= cfg.START_DUG_DEPTH; d++) {
+      this.cells[this.idx(this.entranceCol, this.skyRows + d)] = CELL.DUG;
+    }
+  }
+
+  idx(c, r) { return r * this.cols + c; }
+
+  inBounds(c, r) { return c >= 0 && c < this.cols && r >= 0 && r < this.rows; }
+
+  get(c, r) { return this.inBounds(c, r) ? this.cells[this.idx(c, r)] : CELL.SOIL; }
+
+  /** 深さの段階（0が浅い）。地上は0扱い。 */
+  tierOf(r) {
+    const under = this.rows - this.skyRows;
+    const d = Math.max(0, r - this.skyRows);
+    return Math.min(this.tiers - 1, Math.floor(d * this.tiers / under));
+  }
+
+  /** 掘れるマスか（力の残量は見ない） */
+  isDiggable(c, r) {
+    if (!this.inBounds(c, r)) return false;
+    if (this.cells[this.idx(c, r)] !== CELL.SOIL) return false;
+    // 既に掘られた場所に隣接している所しか掘れない（仕様 4-1）
+    return this.get(c - 1, r) === CELL.DUG
+        || this.get(c + 1, r) === CELL.DUG
+        || this.get(c, r - 1) === CELL.DUG
+        || this.get(c, r + 1) === CELL.DUG;
+  }
+
+  isDug(c, r) { return this.get(c, r) === CELL.DUG; }
+
+  hasPower() { return this.digPower >= this.digCost; }
+
+  dig(c, r) {
+    if (!this.isDiggable(c, r) || !this.hasPower()) return false;
+    this.cells[this.idx(c, r)] = CELL.DUG;
+    this.dugAt[this.idx(c, r)] = ++this.digSerial;
+    this.digPower -= this.digCost;
+    this.version++;
+    // 掘ったマスと、その隣（縁の影とコケが変わる）を描き直す
+    for (const [dc, dr] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      const nc = c + dc, nr = r + dr;
+      if (this.inBounds(nc, nr) && nr >= this.skyRows) this.dirty.add(this.idx(nc, nr));
+    }
+    return true;
+  }
+
+  /** 深さ（地表を0としたマス数） */
+  depthOf(r) { return Math.max(0, r - this.skyRows); }
+
+  update(dt) {
+    this.digPower = Math.min(TUNE.digMax, this.digPower + TUNE.digRegen * dt);
+  }
+}
+
+/* ============================================================================
+   [2.5] 世界（宝箱・湧き場所・モンスター・冒険者）
+   ここも絵のことは知らない。位置と数値だけを持つ。
+   ========================================================================== */
+
+/* --- 方向。0=上 1=左 2=右 3=下。仕様 6章の移動優先順位もこの並びで書く。 --- */
+const DIRS = [
+  { dc: 0, dr: -1 }, // 0 上
+  { dc: -1, dr: 0 }, // 1 左
+  { dc: 1, dr: 0 },  // 2 右
+  { dc: 0, dr: 1 },  // 3 下
+];
+
+// 仕様 6章「移動優先順位」の四つ
+const PRIORITIES = [
+  { name: '↑←→↓', order: [0, 1, 2, 3] },
+  { name: '↓←→↑', order: [3, 1, 2, 0] },
+  { name: '→←↓↑', order: [2, 1, 3, 0] },
+  { name: '←→↓↑', order: [1, 2, 3, 0] },
+];
+
+/* --- 職業（仕様 6章の表） --- */
+const JOBS = {
+  senshi:  { key: 'senshi',  name: 'センシ',  color: '#d8503c', hp: 'hpSenshi',  atk: 'atkSenshi'  },
+  touzoku: { key: 'touzoku', name: 'トウゾク', color: '#48b05a', hp: 'hpTouzoku', atk: 'atkTouzoku' },
+  mahou:   { key: 'mahou',   name: 'マホウ',  color: '#6f7fe0', hp: 'hpMahou',   atk: 'atkMahou'   },
+  souryo:  { key: 'souryo',  name: 'ソウリョ', color: '#e8dc9a', hp: 'hpSouryo',  atk: 'atkSouryo'  },
+};
+
+/* --- 冒険者の状態と、帰る理由 --- */
+const STATE = {
+  explore: 'タンサク',
+  fight:   'セントウ',
+  open:    'アケル',
+  back:    'カエル',
+  flee:    'トウソウ',
+};
+const REASON = {
+  satisfied: { key: 'satisfied', label: 'マンゾク', color: '#f2d24b' },
+  hp:        { key: 'hp',        label: 'ヒンシ',   color: '#e0553f' },
+  collapse:  { key: 'collapse',  label: 'テッタイ', color: '#a06fe0' },
+};
+
+const RARITY_COLOR = ['#8a8a8a', '#b98a4a', '#9aa6b8', '#e0c24a', '#8fd8e8', '#e07fd8'];
+
+let nextId = 1;
+
+class Treasure {
+  constructor(c, r, rarity) {
+    this.id = nextId++;
+    this.c = c; this.r = r;
+    this.rarity = rarity;
+    this.taken = false;
+  }
+}
+
+class Spawner {
+  constructor(c, r) {
+    this.id = nextId++;
+    this.c = c; this.r = r;
+    this.timer = 0;
+    this.alive = 0;
+  }
+}
+
+class Monster {
+  constructor(c, r, home) {
+    this.id = nextId++;
+    this.c = c; this.r = r;
+    this.pc = c; this.pr = r;   // 直前のマス（絵の補間用）
+    this.t = 1;
+    this.home = home;
+    this.hp = TUNE.monsterHp;
+    this.hpMax = TUNE.monsterHp;
+    this.atkTimer = 0;
+    this.dead = false;
+  }
+}
+
+class Adventurer {
+  constructor(job, party, c, r, entrySerial, priority) {
+    this.id = nextId++;
+    this.job = job;
+    this.party = party;
+    this.c = c; this.r = r;
+    this.pc = c; this.pr = r;
+    this.t = 1;
+    this.entrySerial = entrySerial;   // これより後に掘られたマスは使えない
+    this.priority = priority;
+
+    this.hpMax = TUNE[job.hp];
+    this.hp = this.hpMax;
+    this.satisfy = 0;
+    this.deepest = 0;
+
+    this.state = 'explore';
+    this.reason = null;        // 帰る理由（三つのどれか）
+    this.reasonAt = -99;       // いつ帰り始めたか（吹き出しを出す時刻）
+    this.atkTimer = 0;
+    this.healTimer = 0;
+    this.allyTimer = 0;
+    this.openTimer = 0;
+    this.openTarget = null;
+    this.dead = false;
+    this.done = false;
+
+    // 探索の記録（仕様 6章）。冒険者ごとに独立して持つ。
+    const n = board.cols * board.rows;
+    this.check = new Uint8Array(n);   // 0=未 1=チェック中 2=チェック済み
+    this.from = new Int8Array(n).fill(-1); // どの方向から来たか（戻る向き）
+    this.trail = [];                  // 来た道（満足して帰るときに逆にたどる）
+    this.escape = null;               // 逃げるときの経路
+    this.escapeAt = -99;
+
+    // デバッグ表示用
+    this.dbgCounts = [0, 0, 0, 0];
+    this.dbgPick = -1;
+    this.dbgFallback = false;
+  }
+}
+
+class Party {
+  constructor() {
+    this.id = nextId++;
+    this.members = [];
+    this.size = 0;
+  }
+  aliveCount() { return this.members.filter((a) => !a.dead && !a.done).length; }
+}
+
+/* --------------------------------------------------------------------------
+   世界
+   -------------------------------------------------------------------------- */
+
+class World {
+  constructor(board) {
+    this.board = board;
+    this.treasures = [];
+    this.spawners = [];
+    this.monsters = [];
+    this.advs = [];
+    this.parties = [];
+    this.time = 0;
+    this.partyTimer = 0;
+    this.log = [];
+    this.tally = { satisfied: 0, hp: 0, collapse: 0, dead: 0 };
+    // 分岐でどちらへ進んだかの記録。後から来た冒険者を散らばらせるために使う。
+    this.lastChoice = new Map();
+  }
+
+  /** c,r から目的地の方へ一歩。掘られたマスだけを通る。 */
+  stepToward(c, r, tc, tr) {
+    const cand = [];
+    for (let d = 0; d < 4; d++) {
+      const nc = c + DIRS[d].dc, nr = r + DIRS[d].dr;
+      if (!this.board.isDug(nc, nr)) continue;
+      const before = Math.abs(tc - c) + Math.abs(tr - r);
+      const after = Math.abs(tc - nc) + Math.abs(tr - nr);
+      if (after < before) cand.push(d);
+    }
+    if (!cand.length) return -1;
+    return cand[(Math.random() * cand.length) | 0];
+  }
+
+  /* -- 4章の2と3：置く -- */
+  placeSpawner(c, r) {
+    if (!this.board.isDug(c, r)) return false;
+    if (this.occupied(c, r)) return false;
+    this.spawners.push(new Spawner(c, r));
+    return true;
+  }
+
+  placeTreasure(c, r, rarity) {
+    if (!this.board.isDug(c, r)) return false;
+    if (this.occupied(c, r)) return false;
+    this.treasures.push(new Treasure(c, r, rarity));
+    return true;
+  }
+
+  occupied(c, r) {
+    return this.spawners.some((s) => s.c === c && s.r === r)
+        || this.treasures.some((t) => t.c === c && t.r === r);
+  }
+
+  removeAt(c, r) {
+    const si = this.spawners.findIndex((s) => s.c === c && s.r === r);
+    if (si >= 0) { this.spawners.splice(si, 1); return true; }
+    const ti = this.treasures.findIndex((t) => t.c === c && t.r === r);
+    if (ti >= 0) { this.treasures.splice(ti, 1); return true; }
+    return false;
+  }
+
+  /** いま一番レアリティが高い宝。冒険者全員の目的になる（仕様 6章）。 */
+  goalTreasure() {
+    let best = null;
+    for (const t of this.treasures) {
+      // 同じレアリティが複数あるときは、先に置かれたものを目的にする
+      if (!best || t.rarity > best.rarity) best = t;
+    }
+    return best;
+  }
+
+  maxRarity() {
+    const g = this.goalTreasure();
+    return g ? g.rarity : 0;
+  }
+
+  addLog(text, color) {
+    this.log.push({ text, color: color || '#d8dce8', at: this.time });
+    if (this.log.length > 40) this.log.shift();
+  }
+
+  /* -- 進行 -- */
+  update(dt) {
+    this.time += dt;
+    this.updateParties(dt);
+    this.updateSpawners(dt);
+    for (const m of this.monsters) this.updateMonster(m, dt);
+    for (const a of this.advs) this.updateAdventurer(a, dt);
+    this.monsters = this.monsters.filter((m) => !m.dead);
+    this.advs = this.advs.filter((a) => !a.dead && !a.done);
+  }
+
+  /* -- 冒険者が来る -- */
+  updateParties(dt) {
+    this.partyTimer += dt;
+    if (this.partyTimer < TUNE.partyIntervalSec) return;
+    this.partyTimer = 0;
+    // 置いてある宝の最大レアリティが下限を切ると来ない（仕様 6章）
+    if (this.maxRarity() < TUNE.minRarity) return;
+    this.spawnParty();
+  }
+
+  spawnParty() {
+    const comp = [];
+    for (let i = 0; i < TUNE.numSenshi; i++) comp.push(JOBS.senshi);
+    for (let i = 0; i < TUNE.numTouzoku; i++) comp.push(JOBS.touzoku);
+    for (let i = 0; i < TUNE.numMahou; i++) comp.push(JOBS.mahou);
+    for (let i = 0; i < TUNE.numSouryo; i++) comp.push(JOBS.souryo);
+    if (!comp.length) return;
+
+    const party = new Party();
+    party.size = comp.length;
+    const ec = this.board.entranceCol, er = this.board.skyRows;
+    comp.forEach((job, i) => {
+      const pri = PRIORITIES[(nextId + i) % PRIORITIES.length];
+      const a = new Adventurer(job, party, ec, er, this.board.digSerial, pri);
+      a.trail.push(this.board.idx(ec, er));
+      party.members.push(a);
+      this.advs.push(a);
+    });
+    this.parties.push(party);
+    this.addLog(comp.length + 'ニン ハイル', '#9fe0ff');
+  }
+
+  /* -- 湧き場所 -- */
+  updateSpawners(dt) {
+    for (const s of this.spawners) {
+      s.alive = this.monsters.filter((m) => m.home === s && !m.dead).length;
+      if (s.alive >= TUNE.monsterPerSpawner) { s.timer = 0; continue; }
+      s.timer += dt;
+      if (s.timer < TUNE.spawnIntervalSec) continue;
+      s.timer = 0;
+      this.monsters.push(new Monster(s.c, s.r, s));
+    }
+  }
+
+  /* -- モンスター（仕様 5章）：湧き場所の周りをうろつき、近づいた冒険者を攻撃する -- */
+  updateMonster(m, dt) {
+    if (m.hp <= 0) { m.dead = true; return; }
+    m.atkTimer -= dt;
+
+    const target = this.nearestAdv(m.c, m.r, TUNE.monsterAggro);
+    if (target && Math.abs(target.c - m.c) + Math.abs(target.r - m.r) <= 1) {
+      if (m.atkTimer <= 0) {
+        m.atkTimer = TUNE.monsterAtkSec;
+        this.hurtAdv(target, TUNE.monsterAtk);
+      }
+      return;
+    }
+
+    // 移動
+    if (m.t < 1) {
+      m.t = Math.min(1, m.t + TUNE.monsterSpeed * dt);
+      return;
+    }
+    let dir = -1;
+    if (target) {
+      dir = this.stepToward(m.c, m.r, target.c, target.r);
+    } else {
+      // 湧き場所の周りをうろつく
+      const cand = [];
+      for (let d = 0; d < 4; d++) {
+        const nc = m.c + DIRS[d].dc, nr = m.r + DIRS[d].dr;
+        if (!this.board.isDug(nc, nr)) continue;
+        const dist = Math.abs(nc - m.home.c) + Math.abs(nr - m.home.r);
+        if (dist > TUNE.monsterWander) continue;
+        cand.push(d);
+      }
+      if (cand.length) dir = cand[(Math.random() * cand.length) | 0];
+    }
+    if (dir < 0) return;
+    const nc = m.c + DIRS[dir].dc, nr = m.r + DIRS[dir].dr;
+    if (!this.board.isDug(nc, nr)) return;
+    m.pc = m.c; m.pr = m.r; m.c = nc; m.r = nr; m.t = 0;
+  }
+
+  nearestAdv(c, r, range) {
+    let best = null, bd = 1e9;
+    for (const a of this.advs) {
+      if (a.dead || a.done) continue;
+      const d = Math.abs(a.c - c) + Math.abs(a.r - r);
+      if (d <= range && d < bd) { bd = d; best = a; }
+    }
+    return best;
+  }
+
+  monsterAt(c, r) {
+    return this.monsters.find((m) => !m.dead && m.c === c && m.r === r) || null;
+  }
+
+  hurtAdv(a, dmg) {
+    if (a.dead || a.done) return;
+    a.hp -= dmg;
+    if (a.hp <= 0) {
+      a.hp = 0; a.dead = true;
+      this.tally.dead++;
+      this.addLog(a.job.name + ' シボウ フカサ' + this.board.depthOf(a.r), '#e0553f');
+      this.checkCollapse(a.party);
+      return;
+    }
+    // 帰る条件その二：体力が一定割合を切った
+    if (!a.reason && a.hp < a.hpMax * TUNE.fleeHpRatio) this.startReturn(a, REASON.hp);
+  }
+
+  checkCollapse(party) {
+    if (!party) return;
+    if (party.aliveCount() > TUNE.retreatAlive) return;
+    for (const m of party.members) {
+      if (m.dead || m.done || m.reason) continue;
+      this.startReturn(m, REASON.collapse); // 帰る条件その三：崩壊
+    }
+  }
+
+  /** 帰り始める。理由は必ずここで決まり、この瞬間が画面に出る。 */
+  startReturn(a, reason) {
+    a.reason = reason;
+    a.reasonAt = this.time;
+    a.state = (reason === REASON.satisfied) ? 'back' : 'flee';
+    a.escape = null;
+    this.addLog(a.job.name + ' ' + reason.label, reason.color);
+  }
+
+  /* -- 冒険者 -- */
+  updateAdventurer(a, dt) {
+    if (a.dead) return;
+    a.atkTimer -= dt;
+    a.healTimer -= dt;
+
+    // 深くまで到達すると満足が上がる（共通）
+    const depth = this.board.depthOf(a.r);
+    if (depth > a.deepest) {
+      this.addSatisfy(a, (depth - a.deepest) * TUNE.gainDepth);
+      a.deepest = depth;
+    }
+
+    // 僧侶：仲間が生き延びていると満足が上がる
+    if (a.job === JOBS.souryo) {
+      a.allyTimer += dt;
+      if (a.allyTimer >= TUNE.allyTickSec) {
+        a.allyTimer = 0;
+        const allies = a.party ? a.party.aliveCount() - 1 : 0;
+        if (allies > 0) this.addSatisfy(a, allies * TUNE.gainAllyAlive);
+      }
+      this.tryHeal(a);
+    }
+
+    // 入口に着いたら帰り終わり
+    if (a.reason && a.r <= this.board.skyRows && a.c === this.board.entranceCol && a.t >= 1) {
+      a.done = true;
+      this.tally[a.reason.key]++;
+      return;
+    }
+
+    // 宝箱を開けている最中
+    if (a.state === 'open') {
+      a.openTimer -= dt;
+      if (a.openTimer <= 0) this.finishOpen(a);
+      return;
+    }
+
+    // 戦う（帰る途中でも、目の前にいれば殴る。盗賊だけは避ける）
+    if (this.tryFight(a)) return;
+
+    // 移動
+    const speed = TUNE.advSpeed * (a.state === 'flee' ? TUNE.fleeSpeedMul : 1);
+    if (a.t < 1) { a.t = Math.min(1, a.t + speed * dt); return; }
+
+    const next = a.reason ? this.stepHome(a) : this.stepExplore(a);
+    if (next == null) return;
+    this.moveAdv(a, next);
+  }
+
+  moveAdv(a, dir) {
+    const nc = a.c + DIRS[dir].dc, nr = a.r + DIRS[dir].dr;
+    if (!this.board.isDug(nc, nr)) return;
+    a.pc = a.c; a.pr = a.r;
+    a.c = nc; a.r = nr; a.t = 0;
+    const i = this.board.idx(nc, nr);
+    // 「どの方向から来たか」＝戻る向きを記録する
+    a.from[i] = [3, 2, 1, 0][dir];
+    if (!a.reason) a.trail.push(i);
+    // 宝箱の上に乗ったら開ける
+    const t = this.treasures.find((x) => x.c === nc && x.r === nr);
+    if (t && !a.reason) {
+      a.state = 'open';
+      a.openTimer = TUNE.openSec;
+      a.openTarget = t;
+    }
+  }
+
+  finishOpen(a) {
+    const t = a.openTarget;
+    a.openTarget = null;
+    a.state = 'explore';
+    if (!t) return;
+    const i = this.treasures.indexOf(t);
+    if (i < 0) return;
+    this.treasures.splice(i, 1);
+    const gain = (a.job === JOBS.touzoku) ? TUNE.gainTreasureTouzoku : TUNE.gainTreasureOther;
+    this.addSatisfy(a, gain);
+    this.addLog(a.job.name + ' タカラ レア' + t.rarity, RARITY_COLOR[t.rarity] || '#fff');
+  }
+
+  addSatisfy(a, v) {
+    if (a.reason) return;
+    a.satisfy += v;
+    if (a.satisfy >= TUNE.satisfyMax) {
+      a.satisfy = TUNE.satisfyMax;
+      this.startReturn(a, REASON.satisfied); // 帰る条件その一：満足
+    }
+  }
+
+  tryHeal(a) {
+    if (a.healTimer > 0 || !a.party) return;
+    let worst = null;
+    for (const m of a.party.members) {
+      if (m.dead || m.done || m === a) continue;
+      if (m.hp >= m.hpMax) continue;
+      if (Math.abs(m.c - a.c) + Math.abs(m.r - a.r) > TUNE.healRange) continue;
+      if (!worst || m.hp / m.hpMax < worst.hp / worst.hpMax) worst = m;
+    }
+    if (!worst) return;
+    a.healTimer = TUNE.healSec;
+    worst.hp = Math.min(worst.hpMax, worst.hp + TUNE.healAmount);
+  }
+
+  /** 攻撃の対象の選び方（仕様 6章）。戦ったら true。 */
+  tryFight(a) {
+    if (a.job === JOBS.mahou) {
+      // 魔法使い：まっすぐの方向に一定数以上いれば、その方向をまとめて攻撃する
+      let bestDir = -1, bestList = null;
+      for (let d = 0; d < 4; d++) {
+        const list = this.monstersInLine(a.c, a.r, d, TUNE.mageLineRange);
+        if (list.length < TUNE.mageLineMin) continue;
+        if (!bestList || list.length > bestList.length) { bestList = list; bestDir = d; }
+      }
+      if (bestList) {
+        a.state = 'fight';
+        if (a.atkTimer <= 0) {
+          a.atkTimer = TUNE.advAtkSec;
+          let killed = 0;
+          for (const m of bestList) {
+            m.hp -= TUNE[a.job.atk];
+            if (m.hp <= 0 && !m.dead) { m.dead = true; killed++; }
+          }
+          if (killed) {
+            this.addSatisfy(a, killed * TUNE.gainKillMahou);
+            this.addLog('マホウ ' + killed + 'タイ', '#6f7fe0');
+          }
+        }
+        return true;
+      }
+    }
+
+    // それ以外は 上→左→右→下 の順で対象を選ぶ
+    for (const d of [0, 1, 2, 3]) {
+      const m = this.monsterAt(a.c + DIRS[d].dc, a.r + DIRS[d].dr);
+      if (!m) continue;
+      // 盗賊は戦いを避ける。進む先をふさがれているときだけ殴る。
+      if (a.job === JOBS.touzoku && !this.blockedBy(a, m)) continue;
+      a.state = 'fight';
+      if (a.atkTimer <= 0) {
+        a.atkTimer = TUNE.advAtkSec;
+        m.hp -= TUNE[a.job.atk];
+        if (m.hp <= 0 && !m.dead) {
+          m.dead = true;
+          const gain = (a.job === JOBS.senshi) ? TUNE.gainKillSenshi
+                     : (a.job === JOBS.mahou) ? TUNE.gainKillMahou
+                     : TUNE.gainKillOther;
+          this.addSatisfy(a, gain);
+        }
+      }
+      return true;
+    }
+    if (a.state === 'fight') a.state = a.reason ? (a.reason === REASON.satisfied ? 'back' : 'flee') : 'explore';
+    return false;
+  }
+
+  blockedBy(a, m) {
+    const d = a.reason ? this.stepHome(a, true) : a.dbgPick;
+    if (d == null || d < 0) return true;
+    return (a.c + DIRS[d].dc === m.c && a.r + DIRS[d].dr === m.r);
+  }
+
+  monstersInLine(c, r, dir, range) {
+    const out = [];
+    for (let k = 1; k <= range; k++) {
+      const nc = c + DIRS[dir].dc * k, nr = r + DIRS[dir].dr * k;
+      if (!this.board.isDug(nc, nr)) break;
+      const m = this.monsterAt(nc, nr);
+      if (m) out.push(m);
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------------
+     探索の規則（仕様 6章）。勇なまの実装をそのまま使う。簡略化しない。
+     ---------------------------------------------------------------------- */
+
+  /** その冒険者にとって、そのマスは「侵入後に掘られた」か */
+  dugAfterEntry(a, i) { return this.board.dugAt[i] > a.entrySerial; }
+
+  /** その冒険者にとって「移動可能」なマスか（仕様 6章の定義） */
+  movable(a, c, r, ignoreChecking) {
+    if (!this.board.isDug(c, r)) return false;
+    const i = this.board.idx(c, r);
+    if (this.dugAfterEntry(a, i)) return false;          // ← 落としてはいけない一点
+    if (ignoreChecking) return a.check[i] !== 2;          // チェック中は無視、チェック済みは除く
+    return a.check[i] === 0;
+  }
+
+  /** 進める先か（そのマス自体に入れるか） */
+  enterable(a, c, r) {
+    if (!this.board.isDug(c, r)) return false;
+    const i = this.board.idx(c, r);
+    if (this.dugAfterEntry(a, i)) return false;
+    return true;
+  }
+
+  /** 目的の宝が視界に入っているか。上下左右の一直線で、間が掘られていること。 */
+  seesGoal(a, goal) {
+    if (!goal) return -1;
+    if (goal.c !== a.c && goal.r !== a.r) return -1;
+    const dc = Math.sign(goal.c - a.c), dr = Math.sign(goal.r - a.r);
+    const dist = Math.abs(goal.c - a.c) + Math.abs(goal.r - a.r);
+    if (dist === 0 || dist > TUNE.visionRange) return -1;
+    for (let k = 1; k <= dist; k++) {
+      if (!this.board.isDug(a.c + dc * k, a.r + dr * k)) return -1;
+    }
+    return DIRS.findIndex((d) => d.dc === dc && d.dr === dr);
+  }
+
+  stepExplore(a) {
+    const B = this.board;
+    const i = B.idx(a.c, a.r);
+
+    // 1. 自分の周囲4マスと自分のマスを「チェック中」にする
+    if (a.check[i] === 0) a.check[i] = 1;
+    for (let d = 0; d < 4; d++) {
+      const nc = a.c + DIRS[d].dc, nr = a.r + DIRS[d].dr;
+      if (!B.inBounds(nc, nr)) continue;
+      const ni = B.idx(nc, nr);
+      if (a.check[ni] === 0) a.check[ni] = 1;
+    }
+    // 2.「どの方向から来たか」は moveAdv で記録済み
+
+    // 3. 視界に目的があればそちらへ
+    const goalDir = this.seesGoal(a, this.goalTreasure());
+    if (goalDir >= 0 && this.board.isDug(a.c + DIRS[goalDir].dc, a.r + DIRS[goalDir].dr)) {
+      a.state = 'explore';
+      a.dbgPick = goalDir;
+      a.dbgCounts = [0, 0, 0, 0];
+      a.dbgFallback = false;
+      return goalDir;
+    }
+
+    // 4-5. 各方向について、その先の周囲に「移動可能」が何マスあるかを数える
+    let pick = this.pickDirection(a, false);
+    a.dbgFallback = false;
+    if (pick < 0) {
+      // 6. すべて0なら、チェック中の判定を無視してやり直す
+      pick = this.pickDirection(a, true);
+      a.dbgFallback = true;
+    }
+    if (pick < 0) {
+      // 7. それでも進めなければ、そのマスをチェック済みとし、来た道を戻る
+      a.check[i] = 2;
+      a.dbgPick = -1;
+      const back = a.from[i];
+      if (back >= 0 && this.enterable(a, a.c + DIRS[back].dc, a.r + DIRS[back].dr)) return back;
+      if (a.trail.length > 1) {
+        a.trail.pop();
+        const prev = a.trail[a.trail.length - 1];
+        const pc = prev % B.cols, pr = (prev / B.cols) | 0;
+        return DIRS.findIndex((d) => a.c + d.dc === pc && a.r + d.dr === pr);
+      }
+      return null;
+    }
+    a.state = 'explore';
+    a.dbgPick = pick;
+    this.rememberChoice(i, pick);
+    return pick;
+  }
+
+  pickDirection(a, ignoreChecking) {
+    const B = this.board;
+    const counts = [-1, -1, -1, -1];
+    for (let d = 0; d < 4; d++) {
+      const nc = a.c + DIRS[d].dc, nr = a.r + DIRS[d].dr;
+      if (!this.enterable(a, nc, nr)) continue;
+      if (a.check[B.idx(nc, nr)] === 2) continue; // 行き止まりと分かっているマス
+      let n = 0;
+      for (let e = 0; e < 4; e++) {
+        if (this.movable(a, nc + DIRS[e].dc, nr + DIRS[e].dr, ignoreChecking)) n++;
+      }
+      counts[d] = n;
+    }
+    if (!ignoreChecking) a.dbgCounts = counts.slice();
+
+    let best = 0;
+    for (let d = 0; d < 4; d++) if (counts[d] > best) best = counts[d];
+    if (best <= 0) return -1;
+
+    const tied = [];
+    for (let d = 0; d < 4; d++) if (counts[d] === best) tied.push(d);
+    if (tied.length === 1) return tied[0];
+
+    // 組で来たとき：直前の冒険者が進まなかった通路を優先する（仕様 6章）
+    const i = B.idx(a.c, a.r);
+    const prev = this.lastChoice ? this.lastChoice.get(i) : undefined;
+    if (prev !== undefined) {
+      const others = tied.filter((d) => d !== prev);
+      if (others.length) return this.byPriority(a, others);
+    }
+    return this.byPriority(a, tied);
+  }
+
+  byPriority(a, dirs) {
+    for (const d of a.priority.order) if (dirs.includes(d)) return d;
+    return dirs[0];
+  }
+
+  /* -- 帰り道 -- */
+  stepHome(a, peek) {
+    const B = this.board;
+    if (a.reason === REASON.satisfied) {
+      // 満足して帰る：来た道を戻る
+      while (a.trail.length > 1) {
+        const cur = a.trail[a.trail.length - 1];
+        if (cur !== B.idx(a.c, a.r)) { a.trail.pop(); continue; }
+        const prev = a.trail[a.trail.length - 2];
+        const pc = prev % B.cols, pr = (prev / B.cols) | 0;
+        const d = DIRS.findIndex((x) => a.c + x.dc === pc && a.r + x.dr === pr);
+        if (d < 0) { a.trail.pop(); continue; }
+        if (!peek) a.trail.pop();
+        return d;
+      }
+    }
+    // 逃げる：モンスターのいるマスを避けて経路を選ぶ。避けられなければ突っ切る。
+    if (!a.escape || a.escape.length === 0 || this.time - a.escapeAt > 0.5) {
+      a.escape = this.pathToEntrance(a, true) || this.pathToEntrance(a, false);
+      a.escapeAt = this.time;
+    }
+    if (!a.escape || !a.escape.length) return this.stepUp(a);
+    const nx = a.escape[0];
+    const nc = nx % B.cols, nr = (nx / B.cols) | 0;
+    const d = DIRS.findIndex((x) => a.c + x.dc === nc && a.r + x.dr === nr);
+    if (d < 0) { a.escape = null; return this.stepUp(a); }
+    if (!peek) a.escape.shift();
+    return d;
+  }
+
+  stepUp(a) {
+    for (const d of [0, 1, 2, 3]) {
+      if (this.enterable(a, a.c + DIRS[d].dc, a.r + DIRS[d].dr)) return d;
+    }
+    return null;
+  }
+
+  /** 入口までの道を探す。avoidMonsters なら、モンスターのいるマスを通らない。 */
+  pathToEntrance(a, avoidMonsters) {
+    const B = this.board;
+    const start = B.idx(a.c, a.r);
+    const goal = B.idx(B.entranceCol, B.skyRows);
+    if (start === goal) return [];
+    const prev = new Int32Array(B.cols * B.rows).fill(-1);
+    const seen = new Uint8Array(B.cols * B.rows);
+    const q = [start];
+    seen[start] = 1;
+    let head = 0;
+    while (head < q.length) {
+      const cur = q[head++];
+      const cc = cur % B.cols, cr = (cur / B.cols) | 0;
+      for (let d = 0; d < 4; d++) {
+        const nc = cc + DIRS[d].dc, nr = cr + DIRS[d].dr;
+        if (!B.inBounds(nc, nr)) continue;
+        const ni = B.idx(nc, nr);
+        if (seen[ni]) continue;
+        if (!this.enterable(a, nc, nr)) continue;
+        if (avoidMonsters && ni !== goal && this.monsterAt(nc, nr)) continue;
+        seen[ni] = 1; prev[ni] = cur;
+        if (ni === goal) {
+          const path = [];
+          let k = ni;
+          while (k !== start) { path.push(k); k = prev[k]; }
+          path.reverse();
+          return path;
+        }
+        q.push(ni);
+      }
+    }
+    return null;
+  }
+
+  /** 分岐でどちらへ進んだかを覚えておく（組で散らばらせるため） */
+  rememberChoice(i, dir) { this.lastChoice.set(i, dir); }
+}
+
+/* ============================================================================
+   [3] 絵
+   ここから下だけが「見た目」を決めている。盤面のデータは読むだけで書き換えない。
+   あとで絵を差し替えるときは、この節だけを入れ替えればよい。
+   ========================================================================== */
+
+/* --- 絵の形の設定 --------------------------------------------------------- */
+
+const RENDER = {
+  SEAM: 1,    // ブロックとブロックの継ぎ目の太さ（画素）
+  CORNER: 2,  // ブロックの角の丸み（画素）
+};
+
+/* --- 色 ------------------------------------------------------------------ */
+
+const PALETTE = {
+  seam: '#191720',        // マスとマスの継ぎ目
+  skyTop: '#4aa8e8',
+  skyBottom: '#7fcbf2',
+  cloud: '#ffffff',
+  grass: '#6cbf3f',
+  grassDark: '#4b9130',
+  uiBack: '#0d0d14',
+  uiLine: '#e8ecf5',
+  uiText: '#e8ecf5',
+  uiDim: '#7b8398',
+  barFull: '#7fd44a',
+  barLow: '#e0553f',
+  barBack: '#2a2f3d',
+  hoverOk: '#ffffff',
+  hoverNg: '#b8434a',
+};
+
+// 深さ三段階の土（仕様 3.5：上層＝緑がかった茶／中層＝青灰／下層＝紫がかった茶）
+const SOIL_PAL = [
+  { base: '#7d6b3e', hi: '#9d8853', lo: '#544726', moss: '#7cae42' },
+  { base: '#4f5f78', hi: '#6b7c95', lo: '#333d4e', moss: '#5f9070' },
+  { base: '#66465c', hi: '#845f77', lo: '#43303c', moss: '#6f6389' },
+];
+
+// 掘った跡（暗い平らな面）。深さがわずかに残るだけで、基本は暗いグレー。
+const DUG_PAL = [
+  { face: '#3a3630', edge: '#242219' },
+  { face: '#343a45', edge: '#1f242c' },
+  { face: '#3b323f', edge: '#241e27' },
+];
+
+/* --- ドット文字 ----------------------------------------------------------- */
+
+// 五画素×七画素のカタカナ。仕様 3.5「文字は全部ドットのカタカナ」による。
+// 濁点の付くものだけ、点を置く場所のために七画素幅にしてある。
+const FONT_H = 7;
+const FONT = {
+  'ア': ['#####','....#','...#.','.###.','#..#.','...#.','..#..'],
+  'イ': ['...#.','..#..','.#.#.','#..#.','...#.','...#.','...#.'],
+  'ウ': ['..#..','#####','#...#','#...#','....#','...#.','.##..'],
+  'エ': ['#####','..#..','..#..','..#..','..#..','..#..','#####'],
+  'カ': ['.#...','.####','.#..#','####.','.#..#','.#.#.','#.#..'],
+  'ク': ['.####','#...#','....#','...#.','..#..','.#...','#....'],
+  'ケ': ['..#..','.####','##..#','....#','...#.','..#..','.#...'],
+  'サ': ['.#.#.','.#.#.','#####','...#.','...#.','..#..','##...'],
+  'シ': ['##...','...##','##...','....#','....#','..##.','##...'],
+  'セ': ['.#...','.#..#','#####','.#...','.#...','.#..#','.####'],
+  'ソ': ['#...#','.#..#','....#','...#.','..#..','.#...','#....'],
+  'ゾ': ['#...#.#','.#..#.#','....#..','...#...','..#....','.#.....','#......'],
+  'チ': ['...##','.##..','#####','..#..','..#..','.#...','##...'],
+  'ッ': ['.....','.....','#.#..','..#..','.#...','#....','.....'],
+  'テ': ['.####','.....','#####','...#.','...#.','..#..','.##..'],
+  'ト': ['.#...','.#...','.#..#','.#.#.','.##..','.#...','.#...'],
+  'ニ': ['.....','.####','.....','.....','.....','#####','.....'],
+  'ハ': ['..#..','..#..','.#.#.','.#.#.','.#.#.','#...#','#...#'],
+  'タ': ['.####','##..#','...#.','.###.','#.#..','..#..','.#...'],
+  'ヒ': ['#..#.','#.#..','##...','#....','#....','#...#','.####'],
+  'フ': ['#####','....#','....#','...#.','..#..','.#...','#....'],
+  'ホ': ['..#..','#####','..#..','.###.','#.#.#','..#..','..#..'],
+  'ボ': ['..#...#','#####.#','..#....','.###...','#.#.#..','..#....','..#....'],
+  'マ': ['#####','....#','...#.','..#..','.##..','#..#.','...#.'],
+  'メ': ['....#','...#.','.####','##.#.','#..#.','..#..','.#...'],
+  'ラ': ['.####','.....','#####','....#','...#.','..#..','##...'],
+  'リ': ['#...#','#...#','#...#','#...#','....#','...#.','.##..'],
+  'ル': ['#...#','#...#','#...#','.#..#','.#..#','..#.#','...##'],
+  'レ': ['.....','#...#','#...#','#..#.','#..#.','#.#..','##...'],
+  'ン': ['##...','..###','.....','....#','...#.','.##..','#....'],
+  'ョ': ['.....','.....','.###.','...#.','.###.','...#.','.###.'],
+  '0': ['.###.','#...#','#..##','#.#.#','##..#','#...#','.###.'],
+  '1': ['..#..','.##..','..#..','..#..','..#..','..#..','.###.'],
+  '2': ['.###.','#...#','....#','...#.','..#..','.#...','#####'],
+  '3': ['#####','...#.','..#..','...#.','....#','#...#','.###.'],
+  '4': ['...#.','..##.','.#.#.','#..#.','#####','...#.','...#.'],
+  '5': ['#####','#....','####.','....#','....#','#...#','.###.'],
+  '6': ['..##.','.#...','#....','####.','#...#','#...#','.###.'],
+  '7': ['#####','....#','...#.','..#..','..#..','..#..','..#..'],
+  '8': ['.###.','#...#','#...#','.###.','#...#','#...#','.###.'],
+  '9': ['.###.','#...#','#...#','.####','....#','...#.','.##..'],
+  '/': ['....#','....#','...#.','..#..','.#...','#....','#....'],
+  '!': ['..#..','..#..','..#..','..#..','..#..','.....','..#..'],
+  '+': ['.....','..#..','..#..','#####','..#..','..#..','.....'],
+  '-': ['.....','.....','.....','#####','.....','.....','.....'],
+  ' ': ['...','...','...','...','...','...','...'],
+};
+
+// 看板用のごく小さいラテン文字（3〜4×5）
+const TINY = {
+  'I': ['###','.#.','.#.','.#.','###'],
+  'N': ['#..#','##.#','#.##','#..#','#..#'],
+};
+
+/* --- 描画の下請け --------------------------------------------------------- */
+
+function makeGfx(ctx) {
+  const g = {
+    ctx,
+    rect(x, y, w, h, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x | 0, y | 0, w | 0, h | 0);
+    },
+    /** 角の丸い（面取りした）四角。ドットのまま丸くするので円弧は使わない。 */
+    roundRect(x, y, w, h, r, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x + r, y, w - 2 * r, h);
+      ctx.fillRect(x, y + r, r, h - 2 * r);
+      ctx.fillRect(x + w - r, y + r, r, h - 2 * r);
+    },
+    frame(x, y, w, h, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, w, 1);
+      ctx.fillRect(x, y + h - 1, w, 1);
+      ctx.fillRect(x, y, 1, h);
+      ctx.fillRect(x + w - 1, y, 1, h);
+    },
+    /** 三角の山 */
+    tri(cx, baseY, halfW, h, color) {
+      ctx.fillStyle = color;
+      for (let i = 0; i < h; i++) {
+        const w = Math.max(1, Math.round(halfW * (i + 1) / h));
+        ctx.fillRect(cx - w, baseY - h + i, w * 2, 1);
+      }
+    },
+    /** ドット文字を並べる。戻り値は描いた幅。 */
+    text(str, x, y, color, table) {
+      const tbl = table || FONT;
+      ctx.fillStyle = color;
+      let cx = x;
+      for (const ch of str) {
+        const glyph = tbl[ch];
+        if (!glyph) { cx += 6; continue; }
+        for (let row = 0; row < glyph.length; row++) {
+          const line = glyph[row];
+          for (let col = 0; col < line.length; col++) {
+            if (line[col] === '#') ctx.fillRect(cx + col, y + row, 1, 1);
+          }
+        }
+        cx += glyph[0].length + 1;
+      }
+      return cx - x;
+    },
+  };
+  return g;
+}
+
+/** 位置から決まる、毎回同じ値を返す 0〜1 の乱数もどき（土の質感用） */
+function noise(c, r, salt) {
+  let h = (c * 374761393) ^ (r * 668265263) ^ ((salt || 0) * 2246822519);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/* --- 盤面の絵 ------------------------------------------------------------- */
+
+class Renderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.ctx.imageSmoothingEnabled = false;
+    this.g = makeGfx(this.ctx);
+
+    // 盤面全体を一枚の絵として持ち、画面にはその一部を切り出して貼る。
+    // 盤面が縦に長いので、毎回すべて描き直さず、変わったマスだけ描き直す。
+    this.layer = document.createElement('canvas');
+    this.layer.width = SCREEN_W;
+    this.layer.height = WORLD_H;
+    this.layerCtx = this.layer.getContext('2d');
+    this.layerCtx.imageSmoothingEnabled = false;
+    this.layerG = makeGfx(this.layerCtx);
+    this.built = false;
+  }
+
+  draw(board, world, hover, camY) {
+    if (!this.built) {
+      this.drawBoardLayer(board);
+      this.built = true;
+      board.dirty.clear();
+    } else if (board.dirty.size) {
+      this.redrawDirty(board);
+      board.dirty.clear();
+    }
+
+    const ctx = this.ctx;
+    const cam = Math.round(camY);
+    ctx.clearRect(0, 0, SCREEN_W, SCREEN_H);
+    ctx.drawImage(this.layer, 0, cam, SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H);
+
+    if (SHOW.explore) this.drawExploreDebug(world, cam);
+    this.drawTreasures(world, cam);
+    this.drawSpawners(world, cam);
+    this.drawMonsters(world, cam);
+    this.drawAdventurers(world, cam);
+
+    this.drawHover(board, hover, cam);
+    this.drawDepthRuler(board, world, cam);
+    this.drawSurfaceMark(board, cam);
+    if (SHOW.strip) this.drawAdvStrip(world);
+    this.drawTally(world);
+    this.drawGoalBox(world);
+    if (SHOW.log) this.drawLog(world);
+    this.drawDigPower(board);
+  }
+
+  /** 変わったマスだけ描き直す */
+  redrawDirty(board) {
+    const g = this.layerG;
+    let touchesEntrance = false;
+    for (const i of board.dirty) {
+      const c = i % board.cols, r = (i / board.cols) | 0;
+      const t = board.cells[i];
+      if (t === CELL.SOIL) this.drawSoilCell(g, board, c, r);
+      else if (t === CELL.DUG) this.drawDugCell(g, board, c, r);
+      if (r < board.skyRows + 3 && Math.abs(c - board.entranceCol) < 4) touchesEntrance = true;
+    }
+    if (touchesEntrance) this.drawEntrance(g, CONFIG.ENTRANCE_COL * CONFIG.TILE, GROUND_Y);
+  }
+
+  /* -- 空と地上 -- */
+  drawSky(g) {
+    g.rect(0, 0, SCREEN_W, GROUND_Y, PALETTE.skyBottom);
+    g.rect(0, 0, SCREEN_W, Math.round(GROUND_Y * 0.55), PALETTE.skyTop);
+
+    // 雲
+    const cloud = (x, y, s) => {
+      g.rect(x, y + s, s * 6, s * 2, PALETTE.cloud);
+      g.rect(x + s, y, s * 4, s * 2, PALETTE.cloud);
+      g.rect(x + s * 3, y - s, s * 3, s * 2, PALETTE.cloud);
+    };
+    cloud(28, 14, 3);
+    cloud(300, 8, 2);
+    cloud(470, 18, 3);
+
+    // 遠くの山
+    g.tri(360, GROUND_Y, 46, 34, '#3f6a72');
+    g.tri(420, GROUND_Y, 60, 44, '#4b7b82');
+    g.tri(420, GROUND_Y - 30, 20, 14, '#cfe6ea');
+    g.tri(520, GROUND_Y, 44, 30, '#3f6a72');
+
+    // 城（右手）
+    this.drawCastle(g, 468, GROUND_Y);
+
+    // 家と宿屋
+    this.drawHouse(g, 214, GROUND_Y, '#c8503f');
+    this.drawInn(g, 262, GROUND_Y);
+
+    // 木
+    for (const x of [44, 78, 180, 320, 566, 594]) this.drawTree(g, x, GROUND_Y);
+
+    // 草の生えた地面の上端（土の一番上の行に草をかぶせる）
+    g.rect(0, GROUND_Y, SCREEN_W, 1, PALETTE.grass);
+  }
+
+  drawHouse(g, x, baseY, roofColor) {
+    g.rect(x, baseY - 15, 26, 15, '#dcc09a');
+    g.rect(x, baseY - 15, 26, 1, '#b39a78');
+    for (let i = 0; i < 8; i++) {
+      g.rect(x - 3 + i, baseY - 15 - i, 32 - i * 2, 1, roofColor);
+    }
+    g.rect(x + 4, baseY - 9, 6, 6, '#8fd4f0');
+    g.frame(x + 4, baseY - 9, 6, 6, '#7a6144');
+    g.rect(x + 16, baseY - 10, 7, 10, '#6b4423');
+    g.rect(x + 21, baseY - 5, 1, 1, '#e8d98a');
+  }
+
+  drawInn(g, x, baseY) {
+    g.rect(x, baseY - 19, 30, 19, '#e2cfa8');
+    for (let i = 0; i < 9; i++) {
+      g.rect(x - 3 + i, baseY - 19 - i, 36 - i * 2, 1, '#3f7fc0');
+    }
+    g.rect(x + 3, baseY - 13, 7, 6, '#8fd4f0');
+    g.rect(x + 20, baseY - 12, 8, 12, '#6b4423');
+    // INN の看板
+    g.rect(x + 30, baseY - 24, 2, 10, '#6b4423');
+    g.rect(x + 26, baseY - 32, 20, 10, '#f2e6c4');
+    g.frame(x + 26, baseY - 32, 20, 10, '#6b4423');
+    g.text('I', x + 29, baseY - 30, '#3a2a18', TINY);
+    g.text('N', x + 34, baseY - 30, '#3a2a18', TINY);
+    g.text('N', x + 39, baseY - 30, '#3a2a18', TINY);
+  }
+
+  drawTree(g, x, baseY) {
+    g.rect(x - 1, baseY - 10, 3, 10, '#6b4b2a');
+    g.roundRect(x - 8, baseY - 26, 17, 17, 4, '#3f8f36');
+    g.roundRect(x - 6, baseY - 25, 11, 8, 3, '#59ab45');
+  }
+
+  drawCastle(g, x, baseY) {
+    g.rect(x, baseY - 26, 44, 26, '#9aa3ae');
+    g.rect(x, baseY - 26, 44, 2, '#c2c9d2');
+    // 狭間
+    for (let i = 0; i < 6; i++) g.rect(x + i * 8, baseY - 31, 5, 5, '#9aa3ae');
+    // 塔
+    g.rect(x + 34, baseY - 40, 12, 14, '#8b939e');
+    for (let i = 0; i < 3; i++) g.rect(x + 34 + i * 5, baseY - 44, 3, 4, '#8b939e');
+    g.rect(x + 45, baseY - 52, 1, 9, '#6c737d');
+    g.rect(x + 46, baseY - 52, 8, 5, '#c8503f');
+    // 窓
+    g.rect(x + 8, baseY - 18, 4, 6, '#2f3844');
+    g.rect(x + 20, baseY - 18, 4, 6, '#2f3844');
+    g.rect(x + 18, baseY - 10, 8, 10, '#4a3a2a');
+  }
+
+  drawEntrance(g, cellX, baseY) {
+    const T = CONFIG.TILE;
+    const cx = cellX + T / 2; // 入口のマスの中心
+
+    // 左右の岩
+    g.roundRect(cx - 24, baseY - 18, 14, 19, 3, '#7c7568');
+    g.roundRect(cx - 22, baseY - 17, 9, 6, 2, '#968f80');
+    g.roundRect(cx + 10, baseY - 21, 15, 22, 3, '#7c7568');
+    g.roundRect(cx + 12, baseY - 20, 10, 7, 2, '#968f80');
+    // かぶさる岩
+    g.roundRect(cx - 18, baseY - 27, 36, 12, 4, '#6d6659');
+    g.roundRect(cx - 15, baseY - 26, 26, 5, 2, '#8b8474');
+    g.rect(cx - 16, baseY - 16, 32, 2, '#514c42');
+    // 口（奥は暗い）
+    g.roundRect(cx - 11, baseY - 16, 22, 17, 5, '#171420');
+    g.rect(cx - 8, baseY - 3, 16, 4, '#171420');
+  }
+
+  /* -- 土と掘った跡 -- */
+  drawSoilCell(g, board, c, r) {
+    const T = CONFIG.TILE;
+    const S = RENDER.SEAM, CR = RENDER.CORNER;
+    const x = c * T, y = r * T;
+    const bw = T - S;                 // ブロックの一辺
+    const p = SOIL_PAL[board.tierOf(r)];
+
+    g.rect(x, y, T, T, PALETTE.seam); // 継ぎ目が見えるように下地
+    g.roundRect(x, y, bw, bw, CR, p.base);
+
+    // 上と左に明かり、下と右に影
+    g.rect(x + CR, y, bw - CR * 2, 1, p.hi);
+    g.rect(x, y + CR, 1, bw - CR * 2, p.hi);
+    g.rect(x + CR, y + bw - 1, bw - CR * 2, 1, p.lo);
+    g.rect(x + bw - 1, y + CR, 1, bw - CR * 2, p.lo);
+
+    // 粒（均一な色面にしない）
+    for (let i = 0; i < 4; i++) {
+      const nx = 2 + Math.floor(noise(c, r, i * 2 + 1) * (bw - 5));
+      const ny = 2 + Math.floor(noise(c, r, i * 2 + 2) * (bw - 5));
+      const dark = noise(c, r, i + 40) < 0.55;
+      g.rect(x + nx, y + ny, 1 + (i === 0 ? 1 : 0), 1, dark ? p.lo : p.hi);
+    }
+
+    const above = board.get(c, r - 1);
+    if (above === CELL.SKY) {
+      // 地表：草をかぶせる
+      g.rect(x + CR, y, bw - CR * 2, 2, PALETTE.grass);
+      g.rect(x, y + 1, bw, 3, PALETTE.grass);
+      g.rect(x, y + 4, bw, 1, PALETTE.grassDark);
+      for (let i = 0; i < 3; i++) {
+        if (noise(c, r, 90 + i) < 0.5) continue;
+        const gx = x + 2 + Math.floor(noise(c, r, 100 + i) * (bw - 4));
+        g.rect(gx, y - 2, 1, 2, PALETTE.grass);
+      }
+    } else if (above === CELL.DUG) {
+      // 掘った跡に面した上端にコケ
+      for (let i = 0; i < 4; i++) {
+        if (noise(c, r, 120 + i) < 0.62) continue;
+        const gx = x + 2 + Math.floor(noise(c, r, 130 + i) * (bw - 4));
+        g.rect(gx, y, 1 + (noise(c, r, 140 + i) < 0.4 ? 1 : 0), 1, p.moss);
+      }
+    }
+  }
+
+  drawDugCell(g, board, c, r) {
+    const T = CONFIG.TILE;
+    const x = c * T, y = r * T;
+    const p = DUG_PAL[board.tierOf(r)];
+
+    // 穴ではなく、ブロックが剥がれて奥の壁が見えている面
+    g.rect(x, y, T, T, p.face);
+
+    // 土に接している側だけ、奥まって見えるように少し暗くする
+    if (board.get(c, r - 1) === CELL.SOIL) g.rect(x, y, T, 2, p.edge);
+    if (board.get(c - 1, r) === CELL.SOIL) g.rect(x, y, 1, T, p.edge);
+    if (board.get(c + 1, r) === CELL.SOIL) g.rect(x + T - 1, y, 1, T, p.edge);
+    if (board.get(c, r + 1) === CELL.SOIL) g.rect(x, y + T - 1, T, 1, p.edge);
+
+    // ごくわずかな粒（真っ平らだと板に見えるため）
+    for (let i = 0; i < 2; i++) {
+      if (noise(c, r, 200 + i) < 0.6) continue;
+      const nx = 2 + Math.floor(noise(c, r, 210 + i) * (T - 4));
+      const ny = 2 + Math.floor(noise(c, r, 220 + i) * (T - 4));
+      g.rect(x + nx, y + ny, 1, 1, p.edge);
+    }
+  }
+
+  drawBoardLayer(board) {
+    const g = this.layerG;
+    this.layerCtx.clearRect(0, 0, this.layer.width, this.layer.height);
+    this.drawSky(g);
+    for (let r = board.skyRows; r < board.rows; r++) {
+      for (let c = 0; c < board.cols; c++) {
+        const t = board.get(c, r);
+        if (t === CELL.SOIL) this.drawSoilCell(g, board, c, r);
+        else if (t === CELL.DUG) this.drawDugCell(g, board, c, r);
+      }
+    }
+    // 入口の口は土より前に出す
+    this.drawEntrance(g, CONFIG.ENTRANCE_COL * CONFIG.TILE, GROUND_Y);
+  }
+
+  /* ======================================================================
+     置いたもの・生き物の絵
+     ==================================================================== */
+
+  onScreen(r, cam) {
+    const y = r * CONFIG.TILE - cam;
+    return y > -CONFIG.TILE * 2 && y < SCREEN_H + CONFIG.TILE;
+  }
+
+  /** マスの中心（画面の座標）。t は移動の途中経過。 */
+  pos(pc, pr, c, r, t, cam) {
+    const T = CONFIG.TILE;
+    const k = Math.min(1, t);
+    return {
+      x: Math.round((pc + (c - pc) * k) * T + T / 2),
+      y: Math.round((pr + (r - pr) * k) * T + T / 2) - cam,
+    };
+  }
+
+  drawTreasures(world, cam) {
+    const g = this.g;
+    const goal = world.goalTreasure();
+    for (const t of world.treasures) {
+      if (!this.onScreen(t.r, cam)) continue;
+      const p = this.pos(t.c, t.r, t.c, t.r, 1, cam);
+      const col = RARITY_COLOR[t.rarity] || '#fff';
+      g.rect(p.x - 5, p.y - 1, 10, 6, '#6b4423');
+      g.rect(p.x - 5, p.y - 5, 10, 4, col);
+      g.rect(p.x - 5, p.y - 1, 10, 1, '#3a2614');
+      g.rect(p.x - 1, p.y - 2, 2, 3, '#f0e0a0');
+      g.frame(p.x - 5, p.y - 5, 10, 10, '#2a1c10');
+      if (t === goal) {
+        // どれが今の目的かが分かるようにする（仕様 7章）
+        const blink = (Math.floor(world.time * 3) % 2) === 0;
+        if (blink) {
+          for (let i = 0; i < 4; i++) g.rect(p.x - i, p.y - 12 + i, i * 2 + 1, 1, '#ffe14a');
+          g.rect(p.x - 1, p.y - 16, 3, 5, '#ffe14a');
+        }
+      }
+    }
+  }
+
+  drawSpawners(world, cam) {
+    const g = this.g;
+    for (const s of world.spawners) {
+      if (!this.onScreen(s.r, cam)) continue;
+      const p = this.pos(s.c, s.r, s.c, s.r, 1, cam);
+      g.roundRect(p.x - 7, p.y - 7, 14, 14, 4, '#2b1636');
+      g.roundRect(p.x - 5, p.y - 5, 10, 10, 3, '#6a2f8c');
+      g.roundRect(p.x - 3, p.y - 3, 6, 6, 2, '#b055d8');
+      g.rect(p.x - 1, p.y - 1, 2, 2, '#f0c8ff');
+    }
+  }
+
+  drawMonsters(world, cam) {
+    const g = this.g;
+    for (const m of world.monsters) {
+      if (!this.onScreen(m.r, cam)) continue;
+      const p = this.pos(m.pc, m.pr, m.c, m.r, m.t, cam);
+      // 雑魚は粒のように小さい（仕様 3.5）
+      g.roundRect(p.x - 4, p.y - 3, 8, 8, 2, '#4a8f3a');
+      g.rect(p.x - 3, p.y - 2, 6, 1, '#68b055');
+      g.rect(p.x - 3, p.y - 1, 2, 2, '#ffffff');
+      g.rect(p.x + 1, p.y - 1, 2, 2, '#ffffff');
+      g.rect(p.x - 3, p.y, 1, 1, '#101010');
+      g.rect(p.x + 1, p.y, 1, 1, '#101010');
+      if (m.hp < m.hpMax) {
+        g.rect(p.x - 5, p.y - 7, 10, 2, '#301010');
+        g.rect(p.x - 5, p.y - 7, Math.round(10 * m.hp / m.hpMax), 2, '#e05050');
+      }
+    }
+  }
+
+  drawAdventurers(world, cam) {
+    const g = this.g;
+    for (const a of world.advs) {
+      if (!this.onScreen(a.r, cam)) continue;
+      const p = this.pos(a.pc, a.pr, a.c, a.r, a.t, cam);
+      this.drawAdvSprite(g, a, p.x, p.y);
+
+      // 体力と満足（仕様 7章）
+      g.rect(p.x - 6, p.y - 15, 12, 2, '#2a1014');
+      g.rect(p.x - 6, p.y - 15, Math.round(12 * a.hp / a.hpMax), 2, '#e0503c');
+      g.rect(p.x - 6, p.y - 12, 12, 2, '#2a2410');
+      g.rect(p.x - 6, p.y - 12, Math.round(12 * a.satisfy / TUNE.satisfyMax), 2, '#f2d24b');
+
+      // いま何をしているかの印
+      const st = this.stateMark(a);
+      g.rect(p.x + 5, p.y - 12, 3, 3, st);
+
+      // 帰り始めた瞬間の吹き出し（仕様 7章で最重視）
+      if (SHOW.bubble && a.reason && world.time - a.reasonAt < 2.5) {
+        this.drawBubble(g, p.x, p.y - 18, a.reason.label, a.reason.color);
+      }
+    }
+  }
+
+  stateMark(a) {
+    if (a.state === 'fight') return '#ff6a4a';
+    if (a.state === 'open') return '#ffe14a';
+    if (a.state === 'flee') return a.reason ? a.reason.color : '#e0553f';
+    if (a.state === 'back') return '#f2d24b';
+    return '#9fe0ff';
+  }
+
+  drawAdvSprite(g, a, x, y) {
+    const col = a.job.color;
+    // 体（1マス〜1.5マス。マスに対してほぼ等倍：仕様 3.5）
+    g.rect(x - 3, y - 2, 6, 7, col);
+    g.rect(x - 4, y + 5, 8, 2, '#2a2028');
+    g.rect(x - 3, y - 8, 6, 6, '#f0c8a0');   // 顔
+    g.rect(x - 2, y - 6, 1, 1, '#201820');
+    g.rect(x + 1, y - 6, 1, 1, '#201820');
+
+    if (a.job === JOBS.senshi) {              // かぶと＋剣
+      g.rect(x - 4, y - 10, 8, 3, '#9aa3ae');
+      g.rect(x - 4, y - 7, 1, 3, '#9aa3ae');
+      g.rect(x + 3, y - 7, 1, 3, '#9aa3ae');
+      g.rect(x + 5, y - 6, 1, 9, '#d8dce8');
+      g.rect(x + 4, y + 1, 3, 1, '#8a6a3a');
+    } else if (a.job === JOBS.touzoku) {      // フード＋短刀
+      g.rect(x - 4, y - 10, 8, 4, col);
+      g.rect(x - 4, y - 6, 2, 3, col);
+      g.rect(x + 5, y - 2, 1, 5, '#d8dce8');
+    } else if (a.job === JOBS.mahou) {        // とんがり帽子＋杖
+      for (let i = 0; i < 5; i++) g.rect(x - 4 + i, y - 9 - i, 9 - i * 2, 1, col);
+      g.rect(x - 5, y - 9, 10, 1, col);
+      g.rect(x + 5, y - 8, 1, 12, '#8a6a3a');
+      g.rect(x + 4, y - 10, 3, 3, '#8fd8e8');
+    } else {                                  // 僧侶：フード＋十字
+      g.rect(x - 4, y - 10, 8, 4, col);
+      g.rect(x - 1, y - 1, 2, 5, '#f0e0a0');
+      g.rect(x - 3, y + 1, 6, 2, '#f0e0a0');
+    }
+  }
+
+  drawBubble(g, x, y, text, color) {
+    const w = text.length * 6 + 8;
+    const bx = Math.max(2, Math.min(SCREEN_W - w - 2, x - w / 2));
+    g.rect(bx, y - 12, w, 12, '#101018');
+    g.frame(bx, y - 12, w, 12, color);
+    g.rect(x - 2, y, 4, 2, '#101018');
+    g.text(text, bx + 4, y - 9, color);
+  }
+
+  /* -- 探索の規則のデバッグ表示 -- */
+  drawExploreDebug(world, cam) {
+    const g = this.g;
+    const T = CONFIG.TILE;
+    const B = world.board;
+    // 重ねると読めなくなるので、先頭の一人ぶんだけ出す
+    for (const a of world.advs.slice(0, 1)) {
+      // チェック済み・チェック中のマス
+      const r0 = Math.max(B.skyRows, Math.floor(cam / T) - 1);
+      const r1 = Math.min(B.rows, Math.ceil((cam + SCREEN_H) / T) + 1);
+      for (let r = r0; r < r1; r++) {
+        for (let c = 0; c < B.cols; c++) {
+          const v = a.check[B.idx(c, r)];
+          if (!v) continue;
+          const x = c * T, y = r * T - cam;
+          if (v === 1) g.rect(x + 6, y + 6, 4, 4, 'rgba(120,200,255,0.45)');
+          else g.rect(x + 5, y + 5, 6, 6, 'rgba(255,90,90,0.45)');
+        }
+      }
+      if (!this.onScreen(a.r, cam)) continue;
+      // 各方向の数と、選んだ方向
+      const p = this.pos(a.c, a.r, a.c, a.r, 1, cam);
+      const off = [[0, -21], [-19, -3], [15, -3], [0, 12]];
+      for (let d = 0; d < 4; d++) {
+        if (a.dbgCounts[d] < 0) continue;
+        g.text(String(a.dbgCounts[d]), p.x + off[d][0] - 2, p.y + off[d][1],
+          d === a.dbgPick ? '#ffe14a' : '#a8b0c0');
+      }
+      if (a.dbgPick >= 0) {
+        const d = DIRS[a.dbgPick];
+        g.rect(p.x + d.dc * 8 - 1, p.y + d.dr * 8 - 1, 3, 3, a.dbgFallback ? '#ff7ad8' : '#ffe14a');
+      }
+      // 誰の記録を出しているのかが分かるように囲う
+      g.frame(p.x - 8, p.y - 10, 16, 18, '#ffe14a');
+    }
+  }
+
+  /* ======================================================================
+     画面の隅の表示
+     ==================================================================== */
+
+  /** 上端の横帯：冒険者の職業・体力・満足・いま何をしているか（仕様 3.5／7章） */
+  drawAdvStrip(world) {
+    const g = this.g;
+    const list = world.advs.slice(0, 4);
+    if (!list.length) return;
+    const w = 116, h = 25;
+    const x0 = CONFIG.RULER_W + 2;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      const x = x0 + i * (w + 2), y = 1;
+      g.rect(x, y, w, h, 'rgba(8,8,14,0.78)');
+      g.frame(x, y, w, h, a.reason ? a.reason.color : '#3a4152');
+      g.rect(x + 2, y + 2, 5, 5, a.job.color);
+      g.text(a.job.name, x + 9, y + 2, '#e8ecf5');
+      g.text(a.reason ? a.reason.label : STATE[a.state], x + 9 + 29, y + 2,
+        a.reason ? a.reason.color : '#9fe0ff');
+      g.rect(x + 3, y + 11, w - 6, 4, '#2a1014');
+      g.rect(x + 3, y + 11, Math.round((w - 6) * a.hp / a.hpMax), 4, '#e0503c');
+      g.rect(x + 3, y + 17, w - 6, 4, '#2a2410');
+      g.rect(x + 3, y + 17, Math.round((w - 6) * a.satisfy / TUNE.satisfyMax), 4, '#f2d24b');
+    }
+    if (world.advs.length > 4) {
+      g.text('+' + (world.advs.length - 4), x0 + 4 * (w + 2) + 2, 10, '#9fe0ff');
+    }
+  }
+
+  /** 帰った理由の内訳（仕様 8章）。数えて出すだけで、判定には使わない。 */
+  drawTally(world) {
+    const g = this.g;
+    const w = 92, h = 46;
+    const x = SCREEN_W - w - 4, y = 2;
+    g.rect(x, y, w, h, 'rgba(8,8,14,0.78)');
+    g.frame(x, y, w, h, '#e8ecf5');
+    const rows = [
+      ['マンゾク', world.tally.satisfied, REASON.satisfied.color],
+      ['トウソウ', world.tally.hp, REASON.hp.color],
+      ['テッタイ', world.tally.collapse, REASON.collapse.color],
+      ['シボウ', world.tally.dead, '#b0b6c4'],
+    ];
+    rows.forEach((row, i) => {
+      g.text(row[0], x + 4, y + 4 + i * 10, row[2]);
+      g.text(String(row[1]), x + 62, y + 4 + i * 10, '#e8ecf5');
+    });
+  }
+
+  /** どの宝が今の目的か（仕様 7章） */
+  drawGoalBox(world) {
+    const g = this.g;
+    const goal = world.goalTreasure();
+    const x = CONFIG.RULER_W + 3, y = 28;
+    g.rect(x, y, 74, 11, 'rgba(8,8,14,0.72)');
+    g.text('メアテ', x + 3, y + 2, '#e8ecf5');
+    if (goal) {
+      g.text('レア' + goal.rarity, x + 28, y + 2, RARITY_COLOR[goal.rarity]);
+      g.text(String(world.board.depthOf(goal.r)), x + 58, y + 2, '#9fe0ff');
+    } else {
+      g.text('-', x + 30, y + 2, '#7b8398');
+    }
+  }
+
+  /** 出来事をドット文字で流す（画面の外で何が起きたかを見せる） */
+  drawLog(world) {
+    const g = this.g;
+    const n = 7;
+    const lines = world.log.slice(-n);
+    if (!lines.length) return;
+    const h = lines.length * 9 + 4;
+    const x = CONFIG.RULER_W + 3, y = SCREEN_H - h - 30;
+    g.rect(x, y, 168, h, 'rgba(8,8,14,0.62)');
+    lines.forEach((l, i) => {
+      const age = world.time - l.at;
+      g.text(l.text, x + 3, y + 2 + i * 9, age > 8 ? '#6b7386' : l.color);
+    });
+  }
+
+  /* -- 触っているマスの目印 -- */
+  drawHover(board, hover, cam) {
+    if (!hover) return;
+    const T = CONFIG.TILE;
+    const { c, r } = hover;
+    if (!board.inBounds(c, r) || r < board.skyRows) return;
+    const ok = board.isDiggable(c, r) && board.hasPower();
+    const color = ok ? PALETTE.hoverOk : PALETTE.hoverNg;
+    const g = this.g;
+    const x = c * T, y = r * T - cam;
+    // 四隅だけの枠（盤面を隠さない）
+    for (const [ox, oy, dx, dy] of [[0, 0, 1, 1], [T - 1, 0, -1, 1], [0, T - 1, 1, -1], [T - 1, T - 1, -1, -1]]) {
+      g.rect(x + ox, y + oy, dx * 4, 1, color);
+      g.rect(x + ox, y + oy, 1, dy * 4, color);
+    }
+  }
+
+  /* -- 左端の深さの目盛り。地上がどこにあるかを常に示す -- */
+  drawDepthRuler(board, world, cam) {
+    const g = this.g;
+    const w = CONFIG.RULER_W;
+    const toRuler = (worldY) => Math.round(worldY * SCREEN_H / WORLD_H);
+
+    g.rect(0, 0, w, SCREEN_H, 'rgba(8,8,14,0.72)');
+
+    // 深さの三段階を帯で示す
+    const under = board.rows - board.skyRows;
+    for (let t = 0; t < board.tiers; t++) {
+      const y0 = toRuler(GROUND_Y + Math.floor(under * t / board.tiers) * CONFIG.TILE);
+      const y1 = toRuler(GROUND_Y + Math.floor(under * (t + 1) / board.tiers) * CONFIG.TILE);
+      g.rect(1, y0, w - 2, y1 - y0, SOIL_PAL[t].base);
+    }
+    // 地上
+    g.rect(1, 0, w - 2, toRuler(GROUND_Y), PALETTE.skyTop);
+    g.rect(1, toRuler(GROUND_Y) - 1, w - 2, 1, PALETTE.grass);
+
+    // 画面の外で何が起きているか：冒険者とモンスターを点で出す（仕様 7章）
+    if (SHOW.ruler && world) {
+      for (const m of world.monsters) {
+        g.rect(1, toRuler(m.r * CONFIG.TILE), 2, 2, '#4a8f3a');
+      }
+      for (const t of world.treasures) {
+        g.rect(w - 3, toRuler(t.r * CONFIG.TILE), 2, 2, RARITY_COLOR[t.rarity] || '#fff');
+      }
+      for (const a of world.advs) {
+        const y = toRuler(a.r * CONFIG.TILE);
+        g.rect(1, y - 1, w - 2, 3, a.reason ? a.reason.color : a.job.color);
+      }
+    }
+
+    // いま見ている範囲
+    const vy = toRuler(cam);
+    const vh = Math.max(3, toRuler(cam + SCREEN_H) - vy);
+    g.frame(0, vy, w, vh, '#ffffff');
+    g.rect(w - 1, 0, 1, SCREEN_H, '#000000');
+  }
+
+  /* -- 地上がどちらにあるかの目印と、今の深さ -- */
+  drawSurfaceMark(board, cam) {
+    const g = this.g;
+    const x = CONFIG.RULER_W + 3;
+
+    if (cam > 0) {
+      // 地上が画面の上に外れている：上向きの矢印と、地表までのマス数
+      g.rect(x, 1, 62, 11, 'rgba(8,8,14,0.72)');
+      for (let i = 0; i < 4; i++) g.rect(x + 4 - i, 3 + i, 1 + i * 2, 1, PALETTE.grass);
+      g.text('フカサ', x + 12, 3, PALETTE.uiText);
+      g.text(String(Math.round(cam / CONFIG.TILE)), x + 38, 3, PALETTE.uiDim);
+    } else {
+      g.rect(x, 1, 40, 11, 'rgba(8,8,14,0.72)');
+      g.text('フカサ', x + 3, 3, PALETTE.uiText);
+      g.text('0', x + 29, 3, PALETTE.uiDim);
+    }
+  }
+
+  /* -- 掘る力の残量（右下。盤面の上に重ねる） -- */
+  drawDigPower(board) {
+    const g = this.g;
+    const bw = 152, bh = 22;
+    const bx = SCREEN_W - bw - 4;
+    const by = SCREEN_H - bh - 4;
+
+    g.rect(bx, by, bw, bh, 'rgba(8,8,14,0.78)');
+    g.frame(bx, by, bw, bh, PALETTE.uiLine);
+
+    this.drawPickIcon(g, bx + 4, by + 6);
+    g.text('ホルチカラ', bx + 16, by + 3, PALETTE.uiText);
+
+    const cur = Math.floor(board.digPower);
+    g.text(String(cur) + '/' + String(Math.round(TUNE.digMax)), bx + 64, by + 3, PALETTE.uiDim);
+
+    const barX = bx + 16, barY = by + 13, barW = bw - 20, barH = 5;
+    g.rect(barX, barY, barW, barH, PALETTE.barBack);
+    const ratio = board.digPower / TUNE.digMax;
+    const fill = Math.round((barW - 2) * ratio);
+    g.rect(barX + 1, barY + 1, fill, barH - 2, ratio < 0.2 ? PALETTE.barLow : PALETTE.barFull);
+    g.frame(barX, barY, barW, barH, '#4a5164');
+  }
+
+  drawPickIcon(g, x, y) {
+    const head = '#c9d0da', wood = '#a2743f';
+    const rows = [
+      '..#####..',
+      '.##...##.',
+      '#...#...#',
+      '....#....',
+      '...#.....',
+      '..#......',
+      '.#.......',
+      '#........',
+    ];
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < rows[r].length; c++) {
+        if (rows[r][c] !== '#') continue;
+        g.rect(x + c, y + r - 4, 1, 1, r < 3 ? head : wood);
+      }
+    }
+  }
+}
+
+/* ============================================================================
+   [4] 操作と進行
+   ========================================================================== */
+
+const canvas = document.getElementById('screen');
+canvas.width = SCREEN_W;
+canvas.height = SCREEN_H;
+
+const board = new Board(CONFIG);
+const world = new World(board);
+const renderer = new Renderer(canvas);
+
+let pointerX = null;   // いま指している画面上の位置（画素）
+let pointerY = null;
+let hover = null;      // それが盤面全体のどのマスか
+let digging = false;   // 左ボタンで掘っている最中か
+let panning = null;    // 右ボタン等でつかんで動かしている最中の情報
+
+// 4章のプレイヤーの操作は三つ。いまどれを使っているか。
+let mode = 'dig';      // 'dig' | 'spawner' | 'treasure'
+let placeRarity = 3;   // 宝箱を置くときのレアリティ
+
+// 画面を縦にずらす量（画素）。camY が今の位置、camTarget が寄っていく先。
+let camY = 0;
+let camTarget = 0;
+
+const clampCam = (v) => Math.max(0, Math.min(MAX_CAM, v));
+
+function scrollBy(rows) {
+  camTarget = clampCam(camTarget + rows * CONFIG.TILE);
+}
+
+/**
+ * 一マス掘る。掘れた場所が画面の上端・下端に近ければ、画面を一マスぶんずらす。
+ * 追従を「掘れたとき」に紐づけているのは、時間で追従させると
+ * 掘る速さより画面が速く動き、カーソルが掘れる場所から離れてしまうため。
+ */
+function digAt(c, r) {
+  if (!board.dig(c, r)) return false;
+  if (pointerY !== null) {
+    const m = CONFIG.FOLLOW_MARGIN_ROWS * CONFIG.TILE;
+    if (pointerY < m) camTarget = clampCam(camTarget - CONFIG.TILE);
+    else if (pointerY > SCREEN_H - m) camTarget = clampCam(camTarget + CONFIG.TILE);
+  }
+  return true;
+}
+
+/** いまの操作を一マスぶん実行する。置くことにコストは無い（仕様 4章）。 */
+function actAt(c, r) {
+  if (!board.inBounds(c, r)) return;
+  if (mode === 'dig') { digAt(c, r); return; }
+  if (world.removeAt(c, r)) return;          // 同じ所をもう一度押すと取り除く
+  if (mode === 'spawner') world.placeSpawner(c, r);
+  else world.placeTreasure(c, r, placeRarity);
+}
+
+function fitToWindow() {
+  const availW = window.innerWidth - 300;
+  const availH = window.innerHeight - 80;
+  let scale = Math.min(availW / SCREEN_W, availH / SCREEN_H);
+  if (scale >= 1) scale = Math.floor(scale); // 整数倍ならドットが崩れない
+  scale = Math.max(0.5, scale);
+  canvas.style.width = Math.round(SCREEN_W * scale) + 'px';
+  canvas.style.height = Math.round(SCREEN_H * scale) + 'px';
+}
+window.addEventListener('resize', fitToWindow);
+fitToWindow();
+
+/** ブラウザの座標を、画面（608×384）の画素に直す */
+function toScreen(ev) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (ev.clientX - rect.left) * (SCREEN_W / rect.width),
+    y: (ev.clientY - rect.top) * (SCREEN_H / rect.height),
+  };
+}
+
+/** 画面の画素を、盤面全体でのマス目に直す。画面をずらした分だけ足す。 */
+function updateHover() {
+  if (pointerX === null) { hover = null; return; }
+  hover = {
+    c: Math.floor(pointerX / CONFIG.TILE),
+    r: Math.floor((pointerY + camY) / CONFIG.TILE),
+  };
+}
+
+canvas.addEventListener('pointermove', (ev) => {
+  const p = toScreen(ev);
+  pointerX = p.x; pointerY = p.y;
+  if (panning) {
+    camTarget = clampCam(panning.camAt - (pointerY - panning.y));
+    camY = camTarget;
+    updateHover();
+    return;
+  }
+  updateHover();
+  if (digging && mode === 'dig') digAt(hover.c, hover.r);
+});
+
+canvas.addEventListener('pointerleave', () => { pointerX = null; pointerY = null; hover = null; });
+
+canvas.addEventListener('pointerdown', (ev) => {
+  canvas.setPointerCapture(ev.pointerId);
+  const p = toScreen(ev);
+  pointerX = p.x; pointerY = p.y;
+  if (ev.button !== 0) {
+    // 左以外のボタンでつかんで上下に動かす
+    panning = { y: pointerY, camAt: camTarget };
+    return;
+  }
+  digging = true;
+  updateHover();
+  actAt(hover.c, hover.r);
+});
+
+canvas.addEventListener('pointerup', () => { digging = false; panning = null; });
+canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+canvas.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  const dir = Math.sign(ev.deltaY) || 0;
+  scrollBy(dir * CONFIG.SCROLL_WHEEL_ROWS);
+}, { passive: false });
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.target && ev.target.tagName === 'INPUT') return;
+  const k = ev.key;
+  if (k === 'ArrowUp' || k === 'w') scrollBy(-CONFIG.SCROLL_KEY_ROWS);
+  else if (k === 'ArrowDown' || k === 's') scrollBy(CONFIG.SCROLL_KEY_ROWS);
+  else if (k === 'PageUp') scrollBy(-CONFIG.VIEW_ROWS);
+  else if (k === 'PageDown') scrollBy(CONFIG.VIEW_ROWS);
+  else if (k === 'Home') camTarget = 0;
+  else if (k === 'End') camTarget = MAX_CAM;
+  else if (k === '1') setMode('dig');
+  else if (k === '2') setMode('spawner');
+  else if (k === '3') setMode('treasure');
+  else return;
+  ev.preventDefault();
+});
+
+/* ============================================================================
+   [5] つまみの画面（8章）
+   TUNE の値は一つ残らずここから動かせる。分類してたためるようにしてある。
+   ========================================================================== */
+
+const KNOB_GROUPS = [
+  { title: '全体', items: [
+    ['timeScale', '全体の再生速度', 0, 8, 0.1],
+  ]},
+  { title: '掘る', items: [
+    ['digMax', '掘る力の上限', 1, 300, 1],
+    ['digRegen', '掘る力の回復（毎秒）', 0, 40, 0.1],
+  ]},
+  { title: '冒険者が来る', items: [
+    ['partyIntervalSec', '入ってくる間隔（秒）', 1, 90, 0.5],
+    ['minRarity', '来なくなるレアリティの下限', 0, 5, 1],
+    ['numSenshi', '一組の戦士の数', 0, 6, 1],
+    ['numTouzoku', '一組の盗賊の数', 0, 6, 1],
+    ['numMahou', '一組の魔法使いの数', 0, 6, 1],
+    ['numSouryo', '一組の僧侶の数', 0, 6, 1],
+  ]},
+  { title: '冒険者の動き', items: [
+    ['advSpeed', '移動の速さ（マス／秒）', 0.2, 20, 0.1],
+    ['fleeSpeedMul', '逃げるときの速さの倍率', 1, 4, 0.1],
+    ['visionRange', '視界の範囲（マス）', 1, 20, 1],
+    ['openSec', '宝箱を開ける時間（秒）', 0, 10, 0.1],
+  ]},
+  { title: '満足', items: [
+    ['satisfyMax', '満足の上限', 10, 500, 5],
+    ['gainKillSenshi', '上がり幅：戦士がモンスターを倒す', 0, 100, 1],
+    ['gainKillMahou', '上がり幅：魔法使いが倒す（一体）', 0, 100, 1],
+    ['gainKillOther', '上がり幅：その他が倒す', 0, 100, 1],
+    ['gainTreasureTouzoku', '上がり幅：盗賊が宝を開ける', 0, 300, 5],
+    ['gainTreasureOther', '上がり幅：その他が宝を開ける', 0, 300, 5],
+    ['gainAllyAlive', '上がり幅：僧侶／仲間が生き延びる', 0, 50, 1],
+    ['allyTickSec', 'その判定の間隔（秒）', 0.5, 30, 0.5],
+    ['gainDepth', '上がり幅：深さを一マス更新', 0, 20, 0.1],
+  ]},
+  { title: '帰る条件', items: [
+    ['fleeHpRatio', '逃げ出す体力の割合', 0, 1, 0.05],
+    ['retreatAlive', '撤退する残り人数', 0, 8, 1],
+  ]},
+  { title: 'モンスター', items: [
+    ['spawnIntervalSec', '湧く間隔（秒）', 0.5, 60, 0.5],
+    ['monsterPerSpawner', '湧き場所ごとの上限', 1, 12, 1],
+    ['monsterHp', '体力', 1, 200, 1],
+    ['monsterAtk', '攻撃力', 0, 60, 1],
+    ['monsterAtkSec', '攻撃の間隔（秒）', 0.1, 6, 0.1],
+    ['monsterSpeed', '移動の速さ（マス／秒）', 0.2, 12, 0.1],
+    ['monsterWander', 'うろつく範囲（マス）', 0, 20, 1],
+    ['monsterAggro', '気づく距離（マス）', 0, 20, 1],
+  ]},
+  { title: '冒険者の強さ（仕様書に無いぶん）', items: [
+    ['hpSenshi', '戦士の体力', 1, 400, 1],
+    ['atkSenshi', '戦士の攻撃力', 0, 80, 1],
+    ['hpTouzoku', '盗賊の体力', 1, 400, 1],
+    ['atkTouzoku', '盗賊の攻撃力', 0, 80, 1],
+    ['hpMahou', '魔法使いの体力', 1, 400, 1],
+    ['atkMahou', '魔法使いの攻撃力', 0, 80, 1],
+    ['hpSouryo', '僧侶の体力', 1, 400, 1],
+    ['atkSouryo', '僧侶の攻撃力', 0, 80, 1],
+    ['advAtkSec', '攻撃の間隔（秒）', 0.1, 6, 0.1],
+    ['healAmount', '僧侶の回復量', 0, 100, 1],
+    ['healSec', '僧侶の回復の間隔（秒）', 0.2, 20, 0.1],
+    ['healRange', '僧侶の回復が届く距離', 0, 20, 1],
+    ['mageLineRange', '魔法使いのまっすぐの距離', 1, 20, 1],
+    ['mageLineMin', 'まとめ撃ちに必要な数', 1, 10, 1],
+  ]},
+];
+
+const SHOW_ITEMS = [
+  ['explore', '探索の規則のデバッグ表示'],
+  ['ruler', '深さ目盛りに冒険者を点で出す'],
+  ['log', '出来事をドット文字で流す'],
+  ['bubble', '冒険者の吹き出し'],
+  ['strip', '上端の横帯'],
+];
+
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll('[data-mode]').forEach((b) => {
+    b.classList.toggle('on', b.dataset.mode === m);
+  });
+  document.getElementById('rarity-row').style.display = (m === 'treasure') ? '' : 'none';
+}
+
+function buildPanel() {
+  const panel = document.getElementById('panel');
+
+  // 操作の切り替え（4章の三つ）
+  const modes = document.createElement('div');
+  modes.className = 'modes';
+  [['dig', '1 ホル'], ['spawner', '2 ワキバショ'], ['treasure', '3 タカラバコ']].forEach(([m, label]) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.dataset.mode = m;
+    b.onclick = () => setMode(m);
+    modes.appendChild(b);
+  });
+  panel.appendChild(modes);
+
+  const rarityRow = document.createElement('div');
+  rarityRow.id = 'rarity-row';
+  rarityRow.className = 'modes';
+  rarityRow.style.display = 'none';
+  for (let i = 1; i <= 5; i++) {
+    const b = document.createElement('button');
+    b.textContent = 'レア' + i;
+    b.style.color = RARITY_COLOR[i];
+    b.onclick = () => {
+      placeRarity = i;
+      rarityRow.querySelectorAll('button').forEach((x, k) => x.classList.toggle('on', k === i - 1));
+    };
+    if (i === placeRarity) b.classList.add('on');
+    rarityRow.appendChild(b);
+  }
+  panel.appendChild(rarityRow);
+
+  // 見せ方の出し入れ
+  const showBox = document.createElement('details');
+  showBox.open = true;
+  showBox.innerHTML = '<summary>デバッグ表示</summary>';
+  SHOW_ITEMS.forEach(([key, label]) => {
+    const row = document.createElement('label');
+    row.className = 'chk';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = SHOW[key];
+    cb.onchange = () => { SHOW[key] = cb.checked; };
+    row.appendChild(cb);
+    row.appendChild(document.createTextNode(label));
+    showBox.appendChild(row);
+  });
+  panel.appendChild(showBox);
+
+  // つまみ本体
+  KNOB_GROUPS.forEach((grp) => {
+    const d = document.createElement('details');
+    d.innerHTML = '<summary>' + grp.title + '</summary>';
+    grp.items.forEach(([key, label, min, max, step]) => {
+      const row = document.createElement('div');
+      row.className = 'knob';
+      const name = document.createElement('span');
+      name.className = 'kname';
+      name.textContent = label;
+      const val = document.createElement('span');
+      val.className = 'kval';
+      const range = document.createElement('input');
+      range.type = 'range';
+      range.min = min; range.max = max; range.step = step;
+      range.value = TUNE[key];
+      const show = () => { val.textContent = String(TUNE[key]); };
+      range.oninput = () => { TUNE[key] = parseFloat(range.value); show(); };
+      show();
+      row.appendChild(name);
+      row.appendChild(range);
+      row.appendChild(val);
+      d.appendChild(row);
+    });
+    panel.appendChild(d);
+  });
+}
+buildPanel();
+setMode('dig');
+
+// 動きを確かめるための入口（絵や仕組みには使わない）
+window.__dbg = { board, world, renderer, TUNE, SHOW };
+
+let last = performance.now();
+function frame(now) {
+  const real = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  const dt = real * TUNE.timeScale;   // 全体の再生速度（8章）
+
+  board.update(dt);
+  world.update(dt);
+
+  camY += (camTarget - camY) * Math.min(1, real * CONFIG.CAMERA_LERP);
+  if (Math.abs(camTarget - camY) < 0.4) camY = camTarget;
+  updateHover(); // 画面が動けば、同じ場所を指していても別のマスになる
+  if (digging && hover && mode === 'dig') digAt(hover.c, hover.r);
+
+  renderer.draw(board, world, hover, camY);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
